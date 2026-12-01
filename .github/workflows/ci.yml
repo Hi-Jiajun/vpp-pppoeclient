@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Jiajun Liang.
+name: Packaging & Docs CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Shell, YAML & Documentation Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Check shell script syntax and ShellCheck
+        shell: bash
+        run: |
+          bash -n scripts/*.sh
+          shellcheck --severity=warning scripts/*.sh
+
+      - name: Validate YAML files, licenses, and local Markdown links
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import yaml
+
+          for required in ("LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md", "README.md", "README_EN.md"):
+              assert os.path.isfile(required) and os.path.getsize(required) > 0, f"Missing or empty {required}"
+
+          yaml_files = [
+              ".github/workflows/auto-release.yml",
+              ".github/workflows/mirror-from-upstream.yml",
+              ".github/workflows/ci.yml",
+              ".github/ISSUE_TEMPLATE/bug_report.yml",
+          ]
+          for yf in yaml_files:
+              with open(yf, "r", encoding="utf-8") as f:
+                  data = yaml.safe_load(f)
+              assert isinstance(data, dict), f"Invalid YAML root in {yf}"
+
+          md_files = [
+              "README.md",
+              "README_EN.md",
+              "THIRD_PARTY_LICENSES.md",
+              "docs/PERFORMANCE.md",
+              "docs/PERFORMANCE_EN.md",
+          ]
+          link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]+)?\)")
+          for mf in md_files:
+              base_dir = os.path.dirname(mf) or "."
+              with open(mf, "r", encoding="utf-8") as f:
+                  text = f.read()
+              for m in link_re.finditer(text):
+                  target = m.group(1).strip()
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  resolved = os.path.normpath(os.path.join(base_dir, target))
+                  assert os.path.exists(resolved), f"Broken relative link in {mf}: {target} -> {resolved}"
+
+          print("All YAML, license, and Markdown link checks passed.")
+          PY

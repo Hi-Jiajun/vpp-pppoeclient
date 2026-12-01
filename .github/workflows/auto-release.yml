@@ -19,32 +19,100 @@ on:
         default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: auto-release-master
-  cancel-in-progress: true
+  group: auto-release-${{ inputs.vpp_upstream_url || 'fork' }}-${{ inputs.vpp_ref || 'default' }}
+  cancel-in-progress: false
 
 env:
-  # The prebuilt packages track the plugin development branch: it carries the
-  # plugin plus the host-side companion patches (dhcp6_*_get_runtime exports in
-  # src/plugins/dhcp/ and the no-output TX node rename guard in src/vnet/interface.c).
+  # Prebuilt packages default to the plugin development branch, which carries
+  # the plugin (#45678) plus pending Gerrit #47868 (dhcp6_*_get_runtime symbol
+  # exports; Gerrit #46749 is already merged in official FDio/vpp@master).
   # Pass vpp_upstream_url=https://github.com/FDio/vpp.git for upstream-only builds.
-  VPP_UPSTREAM_URL: ${{ github.event.inputs.vpp_upstream_url || 'https://github.com/Hi-Jiajun/vpp.git' }}
+  VPP_DEFAULT_URL: https://github.com/Hi-Jiajun/vpp.git
   VPP_DEFAULT_BRANCH: feat/pr-pppoeclient
 
 jobs:
-  build-prebuilt-packages:
-    name: Build ${{ matrix.distro_id }} ${{ matrix.package_type }}
+  prepare:
+    name: Resolve immutable source commits
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 10
     outputs:
       short_sha: ${{ steps.meta.outputs.short_sha }}
       full_sha: ${{ steps.meta.outputs.full_sha }}
       vpp_ref: ${{ steps.meta.outputs.vpp_ref }}
-      vpp_branch: ${{ steps.meta.outputs.vpp_branch }}
       vpp_upstream_url: ${{ steps.meta.outputs.vpp_upstream_url }}
       vpp_commit: ${{ steps.meta.outputs.vpp_commit }}
+    steps:
+      - name: Checkout master (pppoeclient source tree)
+        uses: actions/checkout@v7
+        with:
+          ref: master
+          path: pppoeclient-src
+          fetch-depth: 0
+
+      - name: Resolve plugin and host VPP commits
+        id: meta
+        shell: bash
+        env:
+          INPUT_MASTER_REF: ${{ inputs.master_ref }}
+          INPUT_VPP_URL: ${{ inputs.vpp_upstream_url }}
+          INPUT_VPP_REF: ${{ inputs.vpp_ref }}
+        run: |
+          cd pppoeclient-src
+          if [[ -n "${INPUT_MASTER_REF}" ]]; then
+            git checkout -q "${INPUT_MASTER_REF}" --
+          fi
+          short_sha="$(git rev-parse --short HEAD)"
+          full_sha="$(git rev-parse HEAD)"
+          cd "${GITHUB_WORKSPACE}"
+
+          vpp_upstream_url="${INPUT_VPP_URL:-${VPP_DEFAULT_URL}}"
+
+          resolve_remote_commit() {
+            local url="$1"
+            local ref="$2"
+            git ls-remote "${url}" \
+              "refs/heads/${ref}" \
+              "refs/tags/${ref}^{}" \
+              "refs/tags/${ref}" \
+              "${ref}" 2>/dev/null | awk 'NR==1{print $1}'
+          }
+
+          if [[ -n "${INPUT_VPP_REF}" ]]; then
+            vpp_ref="${INPUT_VPP_REF}"
+            vpp_commit="$(resolve_remote_commit "${vpp_upstream_url}" "${vpp_ref}")"
+            if [[ -z "${vpp_commit}" && "${vpp_ref}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+              vpp_commit="${vpp_ref}"
+            fi
+          elif [[ "${vpp_upstream_url}" == *"FDio/vpp"* ]]; then
+            vpp_ref="master"
+            vpp_commit="$(resolve_remote_commit "${vpp_upstream_url}" master)"
+          else
+            vpp_ref="${VPP_DEFAULT_BRANCH}"
+            vpp_commit="$(resolve_remote_commit "${vpp_upstream_url}" "${vpp_ref}")"
+          fi
+
+          if [[ -z "${vpp_commit}" ]]; then
+            echo "::error::Cannot resolve ${vpp_upstream_url} @ ${vpp_ref}" >&2
+            exit 1
+          fi
+          echo "Resolved plugin=${full_sha} against ${vpp_upstream_url} @ ${vpp_ref} (${vpp_commit})"
+
+          {
+            echo "short_sha=${short_sha}"
+            echo "full_sha=${full_sha}"
+            echo "vpp_ref=${vpp_ref}"
+            echo "vpp_upstream_url=${vpp_upstream_url}"
+            echo "vpp_commit=${vpp_commit}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-prebuilt-packages:
+    name: Build ${{ matrix.distro_id }} ${{ matrix.package_type }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -57,11 +125,12 @@ jobs:
             make_os_id: ""
             make_os_version_id: ""
             cc_override: ""
+            skip_install_dep: "false"
             bootstrap_cmd: |
               ln -snf /usr/share/zoneinfo/UTC /etc/localtime && echo UTC > /etc/timezone
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                git ca-certificates ruby ruby-dev build-essential rsync
+                git ca-certificates ruby ruby-dev build-essential binutils chrpath ccache python3 rsync
           - distro_id: ubuntu24.04
             container_image: ubuntu:24.04
             package_type: deb
@@ -70,11 +139,12 @@ jobs:
             make_os_id: ""
             make_os_version_id: ""
             cc_override: ""
+            skip_install_dep: "false"
             bootstrap_cmd: |
               ln -snf /usr/share/zoneinfo/UTC /etc/localtime && echo UTC > /etc/timezone
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                git ca-certificates ruby ruby-dev build-essential rsync
+                git ca-certificates ruby ruby-dev build-essential binutils chrpath ccache python3 rsync
           - distro_id: debian12
             container_image: debian:12
             package_type: deb
@@ -83,11 +153,12 @@ jobs:
             make_os_id: ""
             make_os_version_id: ""
             cc_override: ""
+            skip_install_dep: "false"
             bootstrap_cmd: |
               ln -snf /usr/share/zoneinfo/UTC /etc/localtime && echo UTC > /etc/timezone
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                git ca-certificates ruby ruby-dev build-essential rsync
+                git ca-certificates ruby ruby-dev build-essential binutils chrpath ccache python3 rsync
           - distro_id: debian13
             container_image: debian:13
             package_type: deb
@@ -96,11 +167,12 @@ jobs:
             make_os_id: ""
             make_os_version_id: ""
             cc_override: ""
+            skip_install_dep: "false"
             bootstrap_cmd: |
               ln -snf /usr/share/zoneinfo/UTC /etc/localtime && echo UTC > /etc/timezone
               apt-get update
               DEBIAN_FRONTEND=noninteractive apt-get install -y \
-                git ca-certificates ruby ruby-dev build-essential rsync
+                git ca-certificates ruby ruby-dev build-essential binutils chrpath ccache python3 rsync
           - distro_id: fedora43
             container_image: fedora:43
             package_type: rpm
@@ -113,12 +185,10 @@ jobs:
             bootstrap_cmd: |
               dnf install -y \
                 openssl git ca-certificates ruby ruby-devel gcc gcc-c++ make \
-                autoconf automake bison byacc libtool \
                 apr-devel numactl-devel check check-devel ninja-build ccache \
-                xmlto elfutils-libelf-devel libpcap-devel libnl3-devel libmnl-devel \
-                nasm socat subunit subunit-devel openssl-devel python3-devel \
-                python3-ply python3-virtualenv python3-jsonschema cmake llvm clang \
-                chrpath libffi-devel rpm-build \
+                elfutils-libelf-devel libpcap-devel libnl3-devel libmnl-devel \
+                openssl-devel python3 python3-devel python3-ply python3-jsonschema \
+                cmake llvm clang chrpath libffi-devel rpm-build binutils cpio \
                 which findutils rsync
           - distro_id: rockylinux9
             container_image: rockylinux:9
@@ -134,12 +204,10 @@ jobs:
               dnf config-manager --set-enabled crb || true
               dnf install -y \
                 openssl git ca-certificates ruby ruby-devel gcc gcc-c++ make \
-                autoconf automake bison byacc libtool \
                 apr-devel numactl-devel check check-devel ninja-build ccache \
-                xmlto elfutils-libelf-devel libpcap-devel libnl3-devel libmnl-devel \
-                nasm socat subunit subunit-devel openssl-devel python3-devel \
-                python3-ply python3-virtualenv python3-jsonschema cmake llvm clang \
-                infiniband-diags chrpath libffi-devel rpm-build \
+                elfutils-libelf-devel libpcap-devel libnl3-devel libmnl-devel \
+                openssl-devel python3 python3-devel python3-ply python3-jsonschema \
+                cmake llvm clang chrpath libffi-devel rpm-build binutils cpio \
                 which findutils rsync
     container:
       image: ${{ matrix.container_image }}
@@ -150,109 +218,80 @@ jobs:
         shell: bash
         run: ${{ matrix.bootstrap_cmd }}
 
+      - name: Restore ccache
+        uses: actions/cache@v6
+        with:
+          path: /tmp/ccache
+          key: ccache-${{ matrix.distro_id }}-${{ needs.prepare.outputs.vpp_commit }}
+          restore-keys: |
+            ccache-${{ matrix.distro_id }}-
+
       - name: Checkout packaging branch (this workflow's ref)
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
         with:
           path: packaging
           fetch-depth: 1
 
-      - name: Checkout master (pppoeclient source tree)
-        uses: actions/checkout@v5
+      - name: Checkout pinned master commit (pppoeclient source tree)
+        uses: actions/checkout@v7
         with:
-          ref: master
+          ref: ${{ needs.prepare.outputs.full_sha }}
           path: pppoeclient-src
-          fetch-depth: 0
-
-      - name: Switch to requested master commit
-        if: ${{ inputs.master_ref != '' }}
-        shell: bash
-        run: |
-          cd pppoeclient-src
-          git checkout "${{ inputs.master_ref }}"
+          fetch-depth: 1
 
       - name: Install packaging tools
         shell: bash
         run: |
-          gem install --no-document fpm
-
-      - name: Prepare metadata
-        id: meta
-        shell: bash
-        run: |
-          cd pppoeclient-src
-          short_sha="$(git rev-parse --short HEAD)"
-          full_sha="$(git rev-parse HEAD)"
-          cd "${GITHUB_WORKSPACE}"
-
-          resolve_branch_commit() {
-            git ls-remote "$1" "refs/heads/$2" 2>/dev/null | awk 'NR==1{print $1}'
-          }
-
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.vpp_ref }}" ]]; then
-            vpp_ref="${{ inputs.vpp_ref }}"
-            vpp_branch="${vpp_ref}"
-            vpp_commit="$(git ls-remote "${VPP_UPSTREAM_URL}" "${vpp_ref}" "refs/heads/${vpp_ref}" "refs/tags/${vpp_ref}" "refs/tags/${vpp_ref}^{}" 2>/dev/null | awk 'NR==1{print $1}')"
-            [[ -n "${vpp_commit}" ]] || vpp_commit="${vpp_ref}"
-          elif [[ "${VPP_UPSTREAM_URL}" == *"FDio/vpp"* ]]; then
-            # Upstream-only build. Build FDio master rather than the newest tag:
-            # v26.10-rc0 is the version-bump commit from 2026-05-20 and predates
-            # upstream APIs this plugin requires (vlib/handoff.h, the 6-argument
-            # vlib_buffer_enqueue_to_thread).  Such builds do NOT contain the
-            # host-side companion patches, so the build script downgrades its
-            # host-contract checks to warnings.
-            vpp_ref="master"
-            vpp_branch="master"
-            vpp_commit="$(resolve_branch_commit "${VPP_UPSTREAM_URL}" master)"
-          else
-            # Default: build from the project fork branch the mirror syncs from,
-            # so the packages match the branch (plugin + host-side patches).
-            vpp_ref="${VPP_DEFAULT_BRANCH}"
-            vpp_branch="${VPP_DEFAULT_BRANCH}"
-            vpp_commit="$(resolve_branch_commit "${VPP_UPSTREAM_URL}" "${vpp_branch}")"
-          fi
-
-          if [[ -z "${vpp_commit}" ]]; then
-            echo "::error::Cannot resolve ${VPP_UPSTREAM_URL} @ ${vpp_ref}" >&2
-            exit 1
-          fi
-          echo "Building against ${VPP_UPSTREAM_URL} @ ${vpp_branch} (${vpp_commit})"
-
-          {
-            echo "short_sha=${short_sha}"
-            echo "full_sha=${full_sha}"
-            echo "vpp_ref=${vpp_ref}"
-            echo "vpp_branch=${vpp_branch}"
-            echo "vpp_upstream_url=${VPP_UPSTREAM_URL}"
-            echo "vpp_commit=${vpp_commit}"
-          } >> "$GITHUB_OUTPUT"
+          gem install --no-document fpm -v '~> 1.17.0'
 
       - name: Build precompiled package
         shell: bash
+        env:
+          CCACHE_DIR: /tmp/ccache
+          CCACHE_MAXSIZE: 1G
+          VPP_UPSTREAM_URL: ${{ needs.prepare.outputs.vpp_upstream_url }}
+          VPP_COMMIT: ${{ needs.prepare.outputs.vpp_commit }}
+          VPP_REF_LABEL: ${{ needs.prepare.outputs.vpp_ref }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          FULL_SHA: ${{ needs.prepare.outputs.full_sha }}
+          SKIP_INSTALL_DEP: ${{ matrix.skip_install_dep }}
+          PACKAGE_TYPE: ${{ matrix.package_type }}
+          PACKAGE_ARCH: ${{ matrix.package_arch }}
+          DISTRO_ID: ${{ matrix.distro_id }}
+          PLUGIN_LIB_DIR: ${{ matrix.plugin_lib_dir }}
+          MAKE_OS_ID: ${{ matrix.make_os_id }}
+          MAKE_OS_VERSION_ID: ${{ matrix.make_os_version_id }}
+          CC_OVERRIDE: ${{ matrix.cc_override }}
         run: |
           extra_args=()
-          if [[ "${{ matrix.skip_install_dep }}" == "true" ]]; then
+          if [[ "${SKIP_INSTALL_DEP}" == "true" ]]; then
             extra_args+=(--skip-install-dep)
           fi
           chmod +x packaging/scripts/build-binary-packages.sh
           ./packaging/scripts/build-binary-packages.sh \
             --vpp-repo-url "${VPP_UPSTREAM_URL}" \
-            --vpp-ref "${{ steps.meta.outputs.vpp_branch }}" \
-            --package-type "${{ matrix.package_type }}" \
-            --package-arch "${{ matrix.package_arch }}" \
-            --distro-id "${{ matrix.distro_id }}" \
-            --plugin-lib-dir "${{ matrix.plugin_lib_dir }}" \
-            --make-os-id "${{ matrix.make_os_id }}" \
-            --make-os-version-id "${{ matrix.make_os_version_id }}" \
-            --cc "${{ matrix.cc_override }}" \
+            --vpp-ref "${VPP_COMMIT}" \
+            --vpp-ref-label "${VPP_REF_LABEL}" \
+            --package-type "${PACKAGE_TYPE}" \
+            --package-arch "${PACKAGE_ARCH}" \
+            --distro-id "${DISTRO_ID}" \
+            --plugin-lib-dir "${PLUGIN_LIB_DIR}" \
+            --make-os-id "${MAKE_OS_ID}" \
+            --make-os-version-id "${MAKE_OS_VERSION_ID}" \
+            --cc "${CC_OVERRIDE}" \
             "${extra_args[@]}" \
             --plugin-source-dir "${GITHUB_WORKSPACE}/pppoeclient-src" \
             --output-dir dist \
-            --short-sha "${{ steps.meta.outputs.short_sha }}" \
-            --full-sha "${{ steps.meta.outputs.full_sha }}"
+            --short-sha "${SHORT_SHA}" \
+            --full-sha "${FULL_SHA}"
+          ccache -s || true
           ls -lh dist
 
       - name: Verify precompiled package smoke test
         shell: bash
+        env:
+          PACKAGE_TYPE: ${{ matrix.package_type }}
+          PLUGIN_LIB_DIR: ${{ matrix.plugin_lib_dir }}
         run: |
           package_file="$(find dist -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' \) | head -n 1)"
           if [[ -z "${package_file}" ]]; then
@@ -261,95 +300,99 @@ jobs:
           fi
           chmod +x packaging/scripts/verify-prebuilt-package.sh
           ./packaging/scripts/verify-prebuilt-package.sh \
-            --package-type "${{ matrix.package_type }}" \
+            --package-type "${PACKAGE_TYPE}" \
             --package-file "${package_file}" \
-            --plugin-lib-dir "${{ matrix.plugin_lib_dir }}"
+            --plugin-lib-dir "${PLUGIN_LIB_DIR}"
 
       - name: Upload package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: prebuilt-${{ matrix.distro_id }}
           path: dist/*
 
   create-release:
     name: Publish release
-    needs: build-prebuilt-packages
+    needs:
+      - prepare
+      - build-prebuilt-packages
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     concurrency:
       group: auto-release-publish
       cancel-in-progress: false
 
     steps:
-      - name: Checkout packaging branch
-        uses: actions/checkout@v5
-        with:
-          path: packaging
-          fetch-depth: 1
-
-      - name: Prepare release metadata
-        id: meta
-        shell: bash
-        run: |
-          short_sha="${{ needs.build-prebuilt-packages.outputs.short_sha }}"
-          full_sha="${{ needs.build-prebuilt-packages.outputs.full_sha }}"
-          vpp_ref="${{ needs.build-prebuilt-packages.outputs.vpp_ref }}"
-          vpp_commit="${{ needs.build-prebuilt-packages.outputs.vpp_commit }}"
-          vpp_upstream_url="${{ needs.build-prebuilt-packages.outputs.vpp_upstream_url }}"
-          release_date="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
-          vpp_ref_sanitized="$(echo "${vpp_ref}" | sed 's/[^A-Za-z0-9._-]/-/g')"
-          vpp_repo_label="$(echo "${vpp_upstream_url}" | sed -E 's#^https?://(www\.)?github\.com/##; s#\.git$##')"
-          release_tag="fdio-vpp-${vpp_ref_sanitized}-${short_sha}"
-          release_title="${vpp_repo_label}@${vpp_ref} Prebuilt Packages (${short_sha})"
-          {
-            echo "tag=${release_tag}"
-            echo "title=${release_title}"
-            echo "date=${release_date}"
-            echo "vpp_ref=${vpp_ref}"
-            echo "vpp_commit=${vpp_commit}"
-            echo "full_sha=${full_sha}"
-            echo "vpp_upstream_url=${vpp_upstream_url}"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Download built artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Check whether release already exists
-        id: exists
+      - name: Generate SHA256SUMS and release notes
+        id: meta
+        shell: bash
+        env:
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          FULL_SHA: ${{ needs.prepare.outputs.full_sha }}
+          VPP_REF: ${{ needs.prepare.outputs.vpp_ref }}
+          VPP_COMMIT: ${{ needs.prepare.outputs.vpp_commit }}
+          VPP_UPSTREAM_URL: ${{ needs.prepare.outputs.vpp_upstream_url }}
+        run: |
+          (
+            cd dist
+            sha256sum -- *.deb *.rpm | sort -k2 > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+          release_date="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
+          vpp_ref_sanitized="$(echo "${VPP_REF}" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          vpp_repo_label="$(echo "${VPP_UPSTREAM_URL}" | sed -E 's#^https?://(www\.)?github\.com/##; s#\.git$##')"
+          release_tag="fdio-vpp-${vpp_ref_sanitized}-${SHORT_SHA}"
+          release_title="${vpp_repo_label}@${VPP_REF} Prebuilt Packages (${SHORT_SHA})"
+
+          cat > release-notes.md <<EOF
+          Automated prebuilt \`pppoeclient_plugin.so\` packages built on **${release_date}**.
+
+          - **Plugin commit (\`master\`)**: \`${FULL_SHA}\`
+          - **Host VPP source**: \`${VPP_UPSTREAM_URL}\` @ \`${VPP_REF}\` (\`${VPP_COMMIT}\`)
+          - **ABI requirement**: Install alongside a \`vpp\` / \`vpp-plugin-core\` runtime built from the matching VPP commit.
+
+          ### SHA-256 Checksums (\`SHA256SUMS\`)
+          \`\`\`text
+          $(cat dist/SHA256SUMS)
+          \`\`\`
+          EOF
+          sed -i 's/^          //' release-notes.md
+
+          {
+            echo "tag=${release_tag}"
+            echo "title=${release_title}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Publish or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          TARGET_SHA: ${{ needs.prepare.outputs.full_sha }}
         shell: bash
         run: |
-          if gh release view "${{ steps.meta.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              --repo "${{ github.repository }}" \
+              dist/*.deb dist/*.rpm dist/SHA256SUMS \
+              --clobber
+            gh release edit "${TAG}" \
+              --repo "${{ github.repository }}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md
           else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            gh release create "${TAG}" \
+              --repo "${{ github.repository }}" \
+              --target "${TARGET_SHA}" \
+              --title "${TITLE}" \
+              --notes-file release-notes.md \
+              dist/*.deb dist/*.rpm dist/SHA256SUMS
           fi
-
-      - name: Create release
-        if: steps.exists.outputs.exists == 'false'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          gh release create "${{ steps.meta.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            --target "${{ steps.meta.outputs.full_sha }}" \
-            --title "${{ steps.meta.outputs.title }}" \
-            --notes "Automated prebuilt plugin packages from master commit ${{ steps.meta.outputs.full_sha }} against VPP ref ${{ steps.meta.outputs.vpp_ref }} (${{ steps.meta.outputs.vpp_commit }}, repo: ${{ steps.meta.outputs.vpp_upstream_url }}) on ${{ steps.meta.outputs.date }}." \
-            --generate-notes \
-            dist/*.deb dist/*.rpm
-
-      - name: Upload assets to existing release
-        if: steps.exists.outputs.exists == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          gh release upload "${{ steps.meta.outputs.tag }}" \
-            --repo "${{ github.repository }}" \
-            dist/*.deb dist/*.rpm \
-            --clobber

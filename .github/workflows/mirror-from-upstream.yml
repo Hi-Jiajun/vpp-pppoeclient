@@ -5,10 +5,14 @@ name: Mirror pppoeclient from upstream
 on:
   workflow_dispatch:
     inputs:
-      upstream_ref:
-        description: Upstream branch or ref to mirror from
+      upstream_url:
+        description: "Upstream VPP repository URL (defaults to repo var VPP_MIRROR_URL or Hi-Jiajun/vpp.git)"
         required: false
-        default: feat/pr-pppoeclient
+        default: ""
+      upstream_ref:
+        description: "Upstream branch or ref to mirror from (defaults to repo var VPP_MIRROR_REF or feat/pr-pppoeclient)"
+        required: false
+        default: ""
       skip_release:
         description: Skip triggering auto-release even if master updates
         required: false
@@ -24,90 +28,112 @@ concurrency:
   group: mirror-from-upstream
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 env:
-  UPSTREAM_URL: https://github.com/Hi-Jiajun/vpp.git
-  UPSTREAM_REF_DEFAULT: feat/pr-pppoeclient
+  UPSTREAM_URL_DEFAULT: ${{ vars.VPP_MIRROR_URL || 'https://github.com/Hi-Jiajun/vpp.git' }}
+  UPSTREAM_REF_DEFAULT: ${{ vars.VPP_MIRROR_REF || 'feat/pr-pppoeclient' }}
   PLUGIN_PREFIX: src/plugins/pppoeclient
 
 jobs:
   mirror:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 20
     steps:
       - name: Configure git identity
         run: |
           git config --global user.email "actions@github.com"
           git config --global user.name "github-actions[bot]"
 
-      - name: Resolve upstream ref
+      - name: Resolve upstream repository and ref
         id: resolve
+        env:
+          INPUT_UPSTREAM_URL: ${{ inputs.upstream_url }}
+          INPUT_UPSTREAM_REF: ${{ inputs.upstream_ref }}
         run: |
-          upstream_ref="${{ github.event.inputs.upstream_ref }}"
-          if [[ -z "${upstream_ref}" ]]; then
-            upstream_ref="${UPSTREAM_REF_DEFAULT}"
-          fi
-          echo "upstream_ref=${upstream_ref}" >> "$GITHUB_OUTPUT"
+          upstream_url="${INPUT_UPSTREAM_URL:-${UPSTREAM_URL_DEFAULT}}"
+          upstream_ref="${INPUT_UPSTREAM_REF:-${UPSTREAM_REF_DEFAULT}}"
+          {
+            echo "upstream_url=${upstream_url}"
+            echo "upstream_ref=${upstream_ref}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Clone upstream vpp (blobless — trees included, file content fetched on demand)
+        env:
+          UPSTREAM_URL: ${{ steps.resolve.outputs.upstream_url }}
+          UPSTREAM_REF: ${{ steps.resolve.outputs.upstream_ref }}
         run: |
-          git clone --filter=blob:none --no-tags --branch "${{ steps.resolve.outputs.upstream_ref }}" "${UPSTREAM_URL}" upstream-vpp
+          git clone --filter=blob:none --no-tags --branch "${UPSTREAM_REF}" "${UPSTREAM_URL}" upstream-vpp
 
       - name: Run git subtree split for plugin prefix
         id: split
         run: |
           cd upstream-vpp
+          if [[ ! -d "${PLUGIN_PREFIX}" ]]; then
+            echo "::error::Plugin directory '${PLUGIN_PREFIX}' does not exist in fetched ref" >&2
+            exit 1
+          fi
           git subtree split --prefix="${PLUGIN_PREFIX}" -b pppoeclient-split HEAD
           split_tip="$(git rev-parse pppoeclient-split)"
           commit_count="$(git rev-list --count pppoeclient-split)"
-          echo "split_tip=${split_tip}" >> "$GITHUB_OUTPUT"
-          echo "commit_count=${commit_count}" >> "$GITHUB_OUTPUT"
+          {
+            echo "split_tip=${split_tip}"
+            echo "commit_count=${commit_count}"
+          } >> "${GITHUB_OUTPUT}"
           echo "Split produced ${commit_count} commits, tip ${split_tip}"
 
       - name: Fetch current mirror master tip
         id: mirror
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cd upstream-vpp
           git remote add mirror "https://x-access-token:${GITHUB_TOKEN}@github.com/${{ github.repository }}.git"
           mirror_tip="$(git ls-remote mirror refs/heads/master | awk '{print $1}')"
-          echo "mirror_tip=${mirror_tip}" >> "$GITHUB_OUTPUT"
+          echo "mirror_tip=${mirror_tip}" >> "${GITHUB_OUTPUT}"
           echo "Current mirror master tip: ${mirror_tip:-<empty>}"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push to mirror master (force-with-lease)
         id: push
         if: steps.split.outputs.split_tip != steps.mirror.outputs.mirror_tip
+        env:
+          MIRROR_TIP: ${{ steps.mirror.outputs.mirror_tip }}
         run: |
           cd upstream-vpp
-          if [[ -z "${{ steps.mirror.outputs.mirror_tip }}" ]]; then
+          if [[ -z "${MIRROR_TIP}" ]]; then
             echo "Mirror master is empty, doing initial push."
             git push mirror pppoeclient-split:master
           else
             git push mirror pppoeclient-split:master \
-              --force-with-lease="master:${{ steps.mirror.outputs.mirror_tip }}"
+              --force-with-lease="master:${MIRROR_TIP}"
           fi
-          echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "pushed=true" >> "${GITHUB_OUTPUT}"
 
       - name: Skip (mirror already up to date)
         if: steps.split.outputs.split_tip == steps.mirror.outputs.mirror_tip
+        env:
+          SPLIT_TIP: ${{ steps.split.outputs.split_tip }}
         run: |
-          echo "Mirror master already matches split tip (${{ steps.split.outputs.split_tip }})."
+          echo "Mirror master already matches split tip (${SPLIT_TIP})."
           echo "No push needed, no release triggered."
 
       - name: Trigger auto-release workflow
-        if: steps.push.outputs.pushed == 'true' && github.event.inputs.skip_release != 'true'
+        if: steps.push.outputs.pushed == 'true' && inputs.skip_release != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_URL: ${{ steps.resolve.outputs.upstream_url }}
+          UPSTREAM_REF: ${{ steps.resolve.outputs.upstream_ref }}
+          SPLIT_TIP: ${{ steps.split.outputs.split_tip }}
         run: |
-          # Build the packages from the same fork branch this workflow just
-          # mirrored.  The branch carries the plugin plus its host-side
-          # companion patches (dhcp6_*_get_runtime exports in src/plugins/dhcp/
-          # and the no-output TX node rename guard in src/vnet/interface.c);
-          # building against official FDio master would ship the plugin without them.
+          # Build packages from the same branch this workflow just mirrored
+          # (carries #45678 plus pending #47868 dhcp6_*_get_runtime exports;
+          # #46749 is already merged in official FDio/vpp@master).
           gh workflow run auto-release.yml \
             --repo "${{ github.repository }}" \
             --ref "${{ github.ref_name }}" \
             -f vpp_upstream_url="${UPSTREAM_URL}" \
-            -f vpp_ref="${{ steps.resolve.outputs.upstream_ref }}" \
-            -f master_ref="${{ steps.split.outputs.split_tip }}"
-          echo "Triggered auto-release.yml on ref ${{ github.ref_name }} from ${UPSTREAM_URL}@${{ steps.resolve.outputs.upstream_ref }} master_ref ${{ steps.split.outputs.split_tip }}"
+            -f vpp_ref="${UPSTREAM_REF}" \
+            -f master_ref="${SPLIT_TIP}"
+          echo "Triggered auto-release.yml on ref ${{ github.ref_name }} from ${UPSTREAM_URL}@${UPSTREAM_REF} master_ref ${SPLIT_TIP}"

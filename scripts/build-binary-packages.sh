@@ -5,6 +5,7 @@ set -euo pipefail
 
 VPP_REPO_URL="https://github.com/FDio/vpp.git"
 VPP_REF=""
+VPP_REF_LABEL=""
 PACKAGE_TYPE=""
 PACKAGE_ARCH=""
 DISTRO_ID=""
@@ -13,6 +14,7 @@ MAKE_OS_ID=""
 MAKE_OS_VERSION_ID=""
 CC_OVERRIDE=""
 SKIP_INSTALL_DEP=0
+LOOSE_VPP_DEP=0
 OUTPUT_DIR="dist"
 SHORT_SHA=""
 FULL_SHA=""
@@ -25,16 +27,18 @@ Usage: scripts/build-binary-packages.sh [options]
 
 Options:
   --vpp-repo-url <url>     Upstream VPP repository URL
-  --vpp-ref <ref>          Stable VPP ref to build against
+  --vpp-ref <ref>          VPP tag, branch, or commit SHA to build against
+  --vpp-ref-label <label>  Human-readable VPP ref label recorded in docs (defaults to --vpp-ref)
   --package-type <type>    deb or rpm
   --package-arch <arch>    Package architecture, for example amd64 or x86_64
   --distro-id <id>         Distro identifier used in asset names
   --plugin-lib-dir <path>  Final plugin install directory inside the package
-  --make-os-id <id>        Optional OS_ID override passed into the VPP Makefile
-  --make-os-version-id <v> Optional OS_VERSION_ID override passed into the VPP Makefile
-  --cc <compiler>          Optional compiler override passed into the VPP Makefile
+  --make-os-id <id>        Optional OS_ID override passed into VPP install-dep
+  --make-os-version-id <v> Optional OS_VERSION_ID override passed into VPP install-dep
+  --cc <compiler>          Optional C compiler override (for example gcc or clang)
   --skip-install-dep       Skip VPP's top-level make install-dep step
-  --output-dir <dir>       Output directory for built assets
+  --loose-vpp-dep          Use series-wide vpp version range even on snapshot builds
+  --output-dir <dir>       Output directory for built assets (default: dist)
   --short-sha <sha>        Short commit SHA for naming
   --full-sha <sha>         Full commit SHA recorded in docs
   --plugin-source-dir <d>  Path to the pppoeclient source tree (default: <repo>/src/plugins/pppoeclient)
@@ -42,41 +46,72 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Option $1 requires a non-empty value" >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --vpp-repo-url)
+      require_arg "$@"
       VPP_REPO_URL="$2"
       shift 2
       ;;
     --vpp-ref)
+      require_arg "$@"
       VPP_REF="$2"
       shift 2
       ;;
+    --vpp-ref-label)
+      require_arg "$@"
+      VPP_REF_LABEL="$2"
+      shift 2
+      ;;
     --package-type)
+      require_arg "$@"
       PACKAGE_TYPE="$2"
       shift 2
       ;;
     --package-arch)
+      require_arg "$@"
       PACKAGE_ARCH="$2"
       shift 2
       ;;
     --distro-id)
+      require_arg "$@"
       DISTRO_ID="$2"
       shift 2
       ;;
     --plugin-lib-dir)
+      require_arg "$@"
       PLUGIN_LIB_DIR="$2"
       shift 2
       ;;
     --make-os-id)
+      if [[ $# -lt 2 ]]; then
+        echo "Option $1 requires an argument" >&2
+        exit 1
+      fi
       MAKE_OS_ID="$2"
       shift 2
       ;;
     --make-os-version-id)
+      if [[ $# -lt 2 ]]; then
+        echo "Option $1 requires an argument" >&2
+        exit 1
+      fi
       MAKE_OS_VERSION_ID="$2"
       shift 2
       ;;
     --cc)
+      if [[ $# -lt 2 ]]; then
+        echo "Option $1 requires an argument" >&2
+        exit 1
+      fi
       CC_OVERRIDE="$2"
       shift 2
       ;;
@@ -84,19 +119,27 @@ while [[ $# -gt 0 ]]; do
       SKIP_INSTALL_DEP=1
       shift
       ;;
+    --loose-vpp-dep)
+      LOOSE_VPP_DEP=1
+      shift
+      ;;
     --output-dir)
+      require_arg "$@"
       OUTPUT_DIR="$2"
       shift 2
       ;;
     --short-sha)
+      require_arg "$@"
       SHORT_SHA="$2"
       shift 2
       ;;
     --full-sha)
+      require_arg "$@"
       FULL_SHA="$2"
       shift 2
       ;;
     --plugin-source-dir)
+      require_arg "$@"
       PLUGIN_SOURCE_DIR="$2"
       shift 2
       ;;
@@ -119,7 +162,7 @@ require_cmd() {
   fi
 }
 
-for cmd in git fpm find rsync make; do
+for cmd in git fpm find rsync make python3; do
   require_cmd "$cmd"
 done
 
@@ -129,10 +172,19 @@ if [[ -z "${PACKAGE_TYPE}" || -z "${PACKAGE_ARCH}" || -z "${DISTRO_ID}" || -z "$
   exit 1
 fi
 
+if [[ "${PACKAGE_TYPE}" != "deb" && "${PACKAGE_TYPE}" != "rpm" ]]; then
+  echo "Unsupported --package-type '${PACKAGE_TYPE}' (expected deb or rpm)" >&2
+  exit 1
+fi
+
 if [[ -z "${VPP_REF}" ]]; then
   echo "Missing required argument: --vpp-ref" >&2
   usage >&2
   exit 1
+fi
+
+if [[ -z "${VPP_REF_LABEL}" ]]; then
+  VPP_REF_LABEL="${VPP_REF}"
 fi
 
 MAKE_ARGS=()
@@ -145,7 +197,6 @@ fi
 if [[ -n "${CC_OVERRIDE}" ]]; then
   MAKE_ARGS+=("CC=${CC_OVERRIDE}")
 fi
-MAKE_ARGS+=('VPP_EXTRA_CMAKE_ARGS=-DVPP_PLUGINS="ppp,dhcp,pppoeclient"')
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -166,14 +217,22 @@ if [[ -z "${SHORT_SHA}" ]]; then
   SHORT_SHA="$(git -C "${PLUGIN_SOURCE_DIR}" rev-parse --short HEAD 2>/dev/null || git -C "${REPO_ROOT}" rev-parse --short HEAD)"
 fi
 
-rm -rf "${OUTPUT_DIR}"
 mkdir -p "${OUTPUT_DIR}"
 
+cleanup_dir() {
+  local d="$1"
+  if [[ -n "${d}" && -d "${d}" ]]; then
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${d}"
+  fi
+}
+
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/vpp-prebuilt.XXXXXX")"
-trap 'rm -rf "${WORK_ROOT}"' EXIT
+trap 'cleanup_dir "${WORK_ROOT}"' EXIT
 
 TOOLBIN="${WORK_ROOT}/toolbin"
 VPP_WORKTREE="${WORK_ROOT}/vpp"
+CMAKE_BUILD_DIR="${VPP_WORKTREE}/build-plugin"
+CMAKE_INSTALL_DIR="${WORK_ROOT}/vpp-install"
 PKGROOT="${WORK_ROOT}/pkgroot"
 DOCROOT="${PKGROOT}/usr/share/doc/${PACKAGE_NAME}"
 APIDIR="${PKGROOT}/usr/share/vpp/api/plugins"
@@ -243,11 +302,7 @@ rewrite_group_args() {
     elif [[ "\${arg}" == "Development Tools" ]]; then
       rewritten+=("@development-tools")
     else
-      if [[ "\${arg}" == @* ]]; then
-        rewritten+=("\${arg}")
-      else
-        rewritten+=("\${arg}")
-      fi
+      rewritten+=("\${arg}")
     fi
   done
   printf '%s\n' "\${rewritten[@]}"
@@ -283,31 +338,51 @@ fi
 
 VPP_REF_REQUESTED="${VPP_REF}"
 
-echo "Cloning ${VPP_REPO_URL} at ${VPP_REF_REQUESTED}"
-git clone --branch "${VPP_REF_REQUESTED}" "${VPP_REPO_URL}" "${VPP_WORKTREE}"
+echo "Fetching ${VPP_REPO_URL} at ${VPP_REF_REQUESTED} (label: ${VPP_REF_LABEL})"
+git init -q "${VPP_WORKTREE}"
+git -C "${VPP_WORKTREE}" remote add origin "${VPP_REPO_URL}"
+git -C "${VPP_WORKTREE}" fetch --filter=blob:none origin "${VPP_REF_REQUESTED}"
+git -C "${VPP_WORKTREE}" checkout -q FETCH_HEAD
 
 VPP_COMMIT_FULL="$(git -C "${VPP_WORKTREE}" rev-parse HEAD)"
 VPP_COMMIT_SHORT="${VPP_COMMIT_FULL:0:9}"
 echo "VPP source commit: ${VPP_COMMIT_FULL}"
 
-# For non-tag refs (e.g. branch names), detect version from git history
-if ! [[ "${VPP_REF}" =~ ^v[0-9] ]]; then
-  git -C "${VPP_WORKTREE}" fetch --tags https://github.com/FDio/vpp.git || true
-  VPP_REF="$(git -C "${VPP_WORKTREE}" describe --tags --abbrev=0 HEAD 2>/dev/null || echo "v0.0")"
-  echo "Detected VPP version from git: ${VPP_REF}"
+# Fetch upstream v* tags so VPP's src/scripts/version and package naming
+# always resolve the exact release series (e.g. v27.02-rc0).
+if ! [[ "${VPP_REF_LABEL}" =~ ^v[0-9]+\.[0-9]+ ]]; then
+  git -C "${VPP_WORKTREE}" fetch --tags "${VPP_REPO_URL}" 2>/dev/null \
+    || git -C "${VPP_WORKTREE}" fetch --tags https://github.com/FDio/vpp.git
+  VPP_TAG_DETECTED="$(git -C "${VPP_WORKTREE}" describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)"
+  if [[ -z "${VPP_TAG_DETECTED}" ]]; then
+    echo "ERROR: Could not detect VPP v* tag from git history" >&2
+    exit 1
+  fi
+  VPP_REF="${VPP_TAG_DETECTED}"
+  echo "Detected nearest VPP tag: ${VPP_REF}"
+else
+  VPP_REF="${VPP_REF_LABEL}"
 fi
+
+VPP_SCRIPT_VERSION="$("${VPP_WORKTREE}/src/scripts/version" 2>/dev/null || true)"
+if [[ -z "${VPP_SCRIPT_VERSION}" ]]; then
+  echo "${VPP_REF#v}" > "${VPP_WORKTREE}/src/scripts/.version"
+  VPP_SCRIPT_VERSION="${VPP_REF#v}"
+fi
+echo "VPP build version string: ${VPP_SCRIPT_VERSION}"
 
 VPP_VERSION_RAW="${VPP_REF#v}"
 VPP_VERSION="${VPP_VERSION_RAW%%-*}"
 if [[ -z "${VPP_VERSION}" ]]; then
-  VPP_VERSION="0.0"
+  echo "ERROR: Invalid VPP version parsed from '${VPP_REF}'" >&2
+  exit 1
 fi
 
 VPP_REF_SANITIZED="$(echo "${VPP_REF}" | sed 's/[^A-Za-z0-9._-]/-/g')"
 # The iteration pins both the VPP snapshot and the plugin commit, so packages
 # rebuilt from a different VPP source are distinguishable (and sort newer, as
 # "vpp..." > "git..." in both dpkg and rpm version ordering).
-ITERATION_SUFFIX="$(echo "${VPP_VERSION_RAW#${VPP_VERSION}}" | sed 's/^[.-]*//' | sed 's/[^A-Za-z0-9]/./g' | sed 's/\.\.+/./g' | sed 's/^\.//; s/\.$//')"
+ITERATION_SUFFIX="$(echo "${VPP_VERSION_RAW#"${VPP_VERSION}"}" | sed 's/^[.-]*//' | sed 's/[^A-Za-z0-9]/./g' | sed -E 's/\.+/./g' | sed 's/^\.//; s/\.$//')"
 if [[ -n "${ITERATION_SUFFIX}" ]]; then
   PACKAGE_ITERATION="${ITERATION_SUFFIX}.vpp${VPP_COMMIT_SHORT}.git${SHORT_SHA}.${DISTRO_ID}"
 else
@@ -321,37 +396,57 @@ else
 fi
 
 echo "Overlaying current plugin sources"
-rsync -a --delete "${PLUGIN_SOURCE_DIR}/" "${VPP_WORKTREE}/src/plugins/pppoeclient/"
-
-# DPDK >= 26.07 configures its meson venv against the distro python; on
-# Ubuntu 24.04 (python 3.12, no stdlib distutils) the venv must use the
-# setuptools distutils shim or the DPDK build dies with
-# "ModuleNotFoundError: No module named 'distutils'".
-export SETUPTOOLS_USE_DISTUTILS=local
+rsync -a --delete --exclude='.git' "${PLUGIN_SOURCE_DIR}/" "${VPP_WORKTREE}/src/plugins/pppoeclient/"
 
 if [[ "${SKIP_INSTALL_DEP}" -eq 0 ]]; then
   echo "Installing VPP build dependencies"
   export DEBIAN_FRONTEND=noninteractive
   make -C "${VPP_WORKTREE}" UNATTENDED=y SUDO= "${MAKE_ARGS[@]}" install-dep
-else
-  echo "Skipping VPP top-level install-dep step"
-  mkdir -p "${VPP_WORKTREE}/build-root"
-  touch "${VPP_WORKTREE}/build-root/.deps.ok"
 fi
 
-# The prebuilt plugin package does not ship DPDK PMDs; skip DPDK's
-# mlx4/mlx5 drivers so the external DPDK build does not depend on the full
-# rdma-core provider set (and the link step stays deterministic).
-MAKE_ARGS+=('DPDK_MLX_DEFAULT=n')
+CMAKE_BIN="cmake"
+if ! command -v cmake >/dev/null 2>&1 && command -v cmake3 >/dev/null 2>&1; then
+  CMAKE_BIN="cmake3"
+fi
+require_cmd "${CMAKE_BIN}"
+require_cmd ninja
 
-echo "Building plugin binaries against ${VPP_REF}"
-make -C "${VPP_WORKTREE}" "${MAKE_ARGS[@]}" build-release
+# Build only core VPP libraries + ppp/dhcp/pppoeclient directly via CMake+Ninja:
+# - Skips VPP's top-level external-install (DPDK, rdma-core, ipsec-mb, xdp-tools,
+#   quicly, daq) which pppoeclient does not link against, cutting build time ~10x.
+# - Sets CMAKE_SKIP_RPATH=ON so no build-time /tmp DT_RUNPATH leaks into the
+#   installed shared object.
+CMAKE_CONFIGURE_ARGS=(
+  -G Ninja
+  -S "${VPP_WORKTREE}/src"
+  -B "${CMAKE_BUILD_DIR}"
+  -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_INSTALL_PREFIX="${CMAKE_INSTALL_DIR}"
+  -DCMAKE_SKIP_RPATH=ON
+  -DVPP_PLUGINS="ppp;dhcp;pppoeclient"
+  -DVPP_DRIVERS=none
+  -DVPP_CRYPTO_ENGINES=none
+  -DVPP_TOOLS=none
+  -DVPP_TESTS=none
+)
+if [[ -n "${CC_OVERRIDE}" ]]; then
+  CMAKE_CONFIGURE_ARGS+=(-DCMAKE_C_COMPILER="${CC_OVERRIDE}")
+fi
 
-# Host-contract gates.  The plugin resolves these host-side hooks at runtime, so
-# a VPP source without them produces a package that builds cleanly but silently
-# degrades (`show pppoe client detail` -> <unavailable>, PPPoX renames touching
-# an unrelated graph node).  Fork-branch builds must contain them; upstream-only
-# builds only warn.
+echo "Configuring minimal VPP plugin build against ${VPP_REF} (${VPP_COMMIT_SHORT})"
+"${CMAKE_BIN}" "${CMAKE_CONFIGURE_ARGS[@]}"
+echo "Compiling plugin binaries"
+"${CMAKE_BIN}" --build "${CMAKE_BUILD_DIR}"
+"${CMAKE_BIN}" --install "${CMAKE_BUILD_DIR}" >/dev/null
+
+# Host-contract gates:
+# - Gerrit #46749 (068fd58dc6, vnet_rename_interface no-output guard) and
+#   #45674 (0a143dac63, initial DHCPv6 PD runtime exports) are merged in
+#   official FDio/vpp@master;
+# - Gerrit #47868 (dhcp6_ia_na_client_get_runtime + dhcp6_pd_client_get_runtime
+#   __clib_export) is still pending review on Gerrit.
+# Fork builds must export all 4 symbols; upstream-only builds warn if #47868
+# is not yet merged.
 VPP_FORK_BUILD=0
 if [[ "${VPP_REPO_URL}" == *"Hi-Jiajun/vpp"* ]]; then
   VPP_FORK_BUILD=1
@@ -374,37 +469,45 @@ dynamic_symbol_names() {
   fi
 }
 
-DHCP_PLUGIN_SO="$(find "${VPP_WORKTREE}/build-root" -type f -path '*vpp_plugins/dhcp_plugin.so' | head -n 1)"
+DHCP_PLUGIN_SO="$(find "${CMAKE_INSTALL_DIR}" -type f -path '*vpp_plugins/dhcp_plugin.so' | head -n 1)"
 if [[ -z "${DHCP_PLUGIN_SO}" ]]; then
-  DHCP_PLUGIN_SO="$(find "${VPP_WORKTREE}/build-root" -type f -name 'dhcp_plugin.so' | head -n 1)"
+  DHCP_PLUGIN_SO="$(find "${CMAKE_INSTALL_DIR}" -type f -name 'dhcp_plugin.so' | head -n 1)"
 fi
 if [[ -n "${DHCP_PLUGIN_SO}" ]]; then
-  for sym in dhcp6_ia_na_client_get_runtime dhcp6_pd_client_get_runtime; do
+  for sym in \
+    dhcp6_ia_na_client_get_runtime \
+    dhcp6_pd_client_get_runtime \
+    dhcp6_pd_client_get_active_prefix_runtime \
+    dhcp6_pd_client_get_consumer_runtime; do
     if dynamic_symbol_names "${DHCP_PLUGIN_SO}" | grep -qx "${sym}"; then
       echo "Host gate OK: ${sym} exported by dhcp_plugin.so"
     else
-      host_gate_fail "host VPP does not export ${sym}; 'show pppoe client detail' would report <unavailable>"
+      host_gate_fail "host VPP does not export ${sym}; 'show pppoe client detail' DHCPv6 section would report <unavailable>"
     fi
   done
 else
-  echo "WARNING: dhcp_plugin.so not found under build-root; skipped the DHCPv6 export gate" >&2
+  host_gate_fail "dhcp_plugin.so was not produced under ${CMAKE_INSTALL_DIR}"
 fi
 
 if grep -q "dev_class->tx_function || dev_class->tx_fn_registrations" "${VPP_WORKTREE}/src/vnet/interface.c"; then
-  echo "Host gate OK: vnet_rename_interface guard present"
+  echo "Host gate OK: vnet_rename_interface guard present (#46749)"
 else
-  host_gate_fail "host VPP lacks the vnet_rename_interface guard; PPPoX renames would rename an unrelated graph node"
+  host_gate_fail "host VPP lacks the vnet_rename_interface guard (#46749)"
 fi
 
-PPPOECLIENT_SO="$(find "${VPP_WORKTREE}/build-root" -type f -name 'pppoeclient_plugin.so' | head -n 1)"
-PPPOECLIENT_API_JSON="$(find "${VPP_WORKTREE}/build-root" -type f -path '*/share/vpp/api/plugins/pppoeclient.api.json' | head -n 1)"
+PPPOECLIENT_SO="$(find "${CMAKE_INSTALL_DIR}" -type f -name 'pppoeclient_plugin.so' | head -n 1)"
+PPPOECLIENT_API_JSON="$(find "${CMAKE_INSTALL_DIR}" -type f -path '*/share/vpp/api/plugins/pppoeclient.api.json' | head -n 1)"
 
 for path in "${PPPOECLIENT_SO}" "${PPPOECLIENT_API_JSON}"; do
   if [[ -z "${path}" || ! -f "${path}" ]]; then
-    echo "Failed to locate expected build artifact: ${path}" >&2
+    echo "Failed to locate expected build artifact: ${path:-<empty>}" >&2
     exit 1
   fi
 done
+
+if command -v chrpath >/dev/null 2>&1; then
+  chrpath -d "${PPPOECLIENT_SO}" >/dev/null 2>&1 || true
+fi
 
 mkdir -p "${LIBROOT}" "${APIDIR}" "${DOCROOT}"
 
@@ -427,8 +530,9 @@ It also includes the API JSON descriptor:
 
 Package target VPP:
 - repository: ${VPP_REPO_URL}
-- requested ref: ${VPP_REF_REQUESTED}
+- requested ref: ${VPP_REF_LABEL}
 - version tag: ${VPP_REF}
+- version string: ${VPP_SCRIPT_VERSION}
 - commit: ${VPP_COMMIT_FULL}
 
 Plugin source commit:
@@ -439,20 +543,20 @@ Installed locations:
 - API JSON files: /usr/share/vpp/api/plugins
 
 Usage:
-1. Install a matching VPP runtime version for ${VPP_REF}
+1. Install a matching VPP runtime built from the same VPP commit (${VPP_COMMIT_SHORT})
 2. Install this package
-3. Enable the plugins in VPP if needed
+3. Enable pppoeclient_plugin.so (and optionally dhcp_plugin.so) in /etc/vpp/startup.conf
 
 Notes:
-- These are prebuilt plugin packages, not full VPP packages
-- Source-based integration remains documented in the repository README
+- VPP does not guarantee plugin ABI stability across development snapshots; match the host VPP commit on non-release builds
+- Source-based integration is documented in the repository README
 - See NOTICE for the repository attribution notice
 - See THIRD_PARTY_LICENSES.md for mixed third-party licensing (including the
   full upstream notices) in the pppd-derived sources
 EOF
 
 VPP_DEPENDS_ARGS=(-d "vpp")
-if [[ "${VPP_VERSION}" != "0.0" && "${VPP_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
+if [[ "${VPP_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
   VPP_SERIES_YEAR="${BASH_REMATCH[1]}"
   VPP_SERIES_MONTH="${BASH_REMATCH[2]}"
   case "${VPP_SERIES_MONTH}" in
@@ -471,10 +575,22 @@ if [[ "${VPP_VERSION}" != "0.0" && "${VPP_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; t
   esac
   if [[ "${PACKAGE_TYPE}" == "deb" ]]; then
     VPP_DEPENDS_ARGS=(-d "vpp >= ${VPP_VERSION}" -d "vpp << ${VPP_NEXT_SERIES}~")
+    if [[ "${LOOSE_VPP_DEP}" -eq 0 ]] && command -v dpkg >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; then
+      CRYPTO_LIB_PATH="$(ldd "${PPPOECLIENT_SO}" | awk '/libcrypto\.so/{print $3; exit}')"
+      if [[ -n "${CRYPTO_LIB_PATH}" && -e "${CRYPTO_LIB_PATH}" ]]; then
+        CRYPTO_DEB_PKG="$(dpkg -S "$(readlink -f "${CRYPTO_LIB_PATH}")" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
+        if [[ -n "${CRYPTO_DEB_PKG}" ]]; then
+          echo "Detected Debian/Ubuntu OpenSSL runtime package: ${CRYPTO_DEB_PKG}"
+          VPP_DEPENDS_ARGS+=(-d "${CRYPTO_DEB_PKG}")
+        fi
+      fi
+    fi
   else
     VPP_DEPENDS_ARGS=(-d "vpp >= ${VPP_VERSION}" -d "vpp < ${VPP_NEXT_SERIES}")
   fi
 fi
+
+rm -f "${OUTPUT_DIR}/${ASSET_NAME}"
 
 FPM_ARGS=(
   -s dir
@@ -483,9 +599,9 @@ FPM_ARGS=(
   -v "${VPP_VERSION}"
   --iteration "${PACKAGE_ITERATION}"
   -a "${PACKAGE_ARCH}"
-  --description "Prebuilt VPP PPPoE client plugins for ${VPP_REF} (source ${VPP_REPO_URL}@${VPP_REF_REQUESTED} ${VPP_COMMIT_SHORT})"
+  --description "Prebuilt VPP PPPoE client plugin for ${VPP_REF} (source ${VPP_REPO_URL}@${VPP_REF_LABEL} ${VPP_COMMIT_SHORT})"
   --url "https://github.com/Hi-Jiajun/vpp-pppoeclient"
-  --license "Apache-2.0"
+  --license "Apache-2.0 AND BSD-Attribution-HPND-disclaimer AND HPND-INRIA-IMAG AND Mackerras-3-Clause AND Mackerras-3-Clause-acknowledgment"
   --maintainer "Jiajun Liang"
   --package "${OUTPUT_DIR}/${ASSET_NAME}"
   -C "${PKGROOT}"

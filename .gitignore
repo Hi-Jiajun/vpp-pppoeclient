@@ -1,8 +1,12 @@
-# Build artifacts
+# Build and package artifacts
 *.o
 *.so
 *.a
+*.deb
+*.rpm
+SHA256SUMS
 build-root/
+dist/
 
 # Editor files
 *.swp

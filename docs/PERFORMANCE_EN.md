@@ -1,5 +1,7 @@
 # Performance Benchmarks
 
+[← Back to Main README](../README_EN.md) | [中文版](./PERFORMANCE.md)
+
 > **Date**: 2026-09-09
 > **Plugin version**: `feat/pr-pppoeclient` @ `91ee6254d` (same content as `8ca924fcb` before the 2026-09-18 rebase; VPP baseline: official master snapshot `v26.10-rc0~463-g743392f24`)
 > **Scope**: short 5-second smoke benchmarks to establish the performance class;
@@ -7,7 +9,7 @@
 
 > Note: the test VM's `show version` reported `v26.10-rc0~425-g3ee242713`; that was stale git
 > metadata left over from an earlier source sync. The plugin sources were verified byte-for-byte
-> identical to the current branch `91ee6254d` (was `8ca924fcb` before the rebase).
+> identical to the tested snapshot commit `91ee6254d` (was `8ca924fcb` before the rebase).
 
 ## 1. Environment
 
@@ -37,6 +39,7 @@ Path: Windows → CHR PPPoE server → VM 122 (VPP pppoeclient).
 > The CLI create time is plugin-side processing (~0.06 ms/session).
 > The end-to-end 46 sessions/s is limited by the CHR PADI/LCP/CHAP/IPCP
 > handshake round trips, not by the plugin.
+> The shared TX node rename guard for no-output device classes is now merged in upstream `FDio/vpp@master` as Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) (`068fd58dc6`).
 
 ## 3. Dataplane throughput (5 s, 10G VF)
 

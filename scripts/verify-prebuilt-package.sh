@@ -19,17 +19,28 @@ Options:
 EOF
 }
 
+require_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Option $1 requires a non-empty value" >&2
+    usage >&2
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --package-type)
+      require_arg "$@"
       PACKAGE_TYPE="$2"
       shift 2
       ;;
     --package-file)
+      require_arg "$@"
       PACKAGE_FILE="$2"
       shift 2
       ;;
     --plugin-lib-dir)
+      require_arg "$@"
       PLUGIN_LIB_DIR="$2"
       shift 2
       ;;
@@ -50,6 +61,13 @@ if [[ -z "${PACKAGE_TYPE}" || -z "${PACKAGE_FILE}" || -z "${PLUGIN_LIB_DIR}" ]];
   usage >&2
   exit 1
 fi
+
+if [[ ! -f "${PACKAGE_FILE}" ]]; then
+  echo "Package file not found: ${PACKAGE_FILE}" >&2
+  exit 1
+fi
+
+PACKAGE_FILE="$(cd "$(dirname "${PACKAGE_FILE}")" && pwd)/$(basename "${PACKAGE_FILE}")"
 
 require_cmd() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -78,6 +96,28 @@ verify_elf() {
     echo "Expected ELF shared object, got unexpected header for: ${path}" >&2
     exit 1
   fi
+
+  if command -v readelf >/dev/null 2>&1; then
+    local dyn_out
+    dyn_out="$(readelf -d "${path}")"
+    if grep -Eq '\((RPATH|RUNPATH)\)' <<<"${dyn_out}"; then
+      echo "Security check failed: unexpected RPATH/RUNPATH found in ${path}:" >&2
+      grep -E '\((RPATH|RUNPATH)\)' <<<"${dyn_out}" >&2
+      exit 1
+    fi
+    if ! grep -q 'libcrypto\.so' <<<"${dyn_out}"; then
+      echo "Expected NEEDED entry for libcrypto.so in ${path}" >&2
+      exit 1
+    fi
+    if readelf -lW "${path}" | grep 'GNU_STACK' | grep -q 'RWE'; then
+      echo "Security check failed: executable stack (GNU_STACK RWE) in ${path}" >&2
+      exit 1
+    fi
+    if ! readelf --dyn-syms -W "${path}" | grep -q 'vlib_plugin_registration'; then
+      echo "Expected exported vlib_plugin_registration symbol in ${path}" >&2
+      exit 1
+    fi
+  fi
 }
 
 verify_json() {
@@ -87,19 +127,27 @@ import json
 import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as f:
-    json.load(f)
+    data = json.load(f)
+
+if "vl_api_version" not in data:
+    raise SystemExit("Missing vl_api_version in API JSON")
+
+msg_names = {m[0] for m in data.get("messages", []) if isinstance(m, list) and m}
+for required in ("pppoeclient_add_del", "pppoeclient_details", "pppoeclient_set_options"):
+    if required not in msg_names:
+        raise SystemExit(f"Missing expected API message {required} in API JSON")
 EOF
 }
 
-PACKAGE_FILE="$(cd "$(dirname "${PACKAGE_FILE}")" && pwd)/$(basename "${PACKAGE_FILE}")"
-
-if [[ ! -f "${PACKAGE_FILE}" ]]; then
-  echo "Package file not found: ${PACKAGE_FILE}" >&2
-  exit 1
-fi
+cleanup_dir() {
+  local d="$1"
+  if [[ -n "${d}" && -d "${d}" ]]; then
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "${d}"
+  fi
+}
 
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/pkg-verify.XXXXXX")"
-trap 'rm -rf "${WORK_ROOT}"' EXIT
+trap 'cleanup_dir "${WORK_ROOT}"' EXIT
 ROOTDIR="${WORK_ROOT}/root"
 mkdir -p "${ROOTDIR}"
 
@@ -120,6 +168,8 @@ case "${PACKAGE_TYPE}" in
     ;;
   rpm)
     require_cmd rpm
+    require_cmd rpm2cpio
+    require_cmd cpio
     require_cmd python3
 
     package_requires="$(rpm -qpR "${PACKAGE_FILE}")"
@@ -131,8 +181,7 @@ case "${PACKAGE_TYPE}" in
 
     rpm -qpi "${PACKAGE_FILE}" >/dev/null
     rpm -qpl "${PACKAGE_FILE}" >/dev/null
-    rpm --root "${ROOTDIR}" --dbpath /var/lib/rpm --initdb >/dev/null
-    rpm --root "${ROOTDIR}" --dbpath /var/lib/rpm --nodeps --nosignature -ivh "${PACKAGE_FILE}" >/dev/null
+    rpm2cpio "${PACKAGE_FILE}" | (cd "${ROOTDIR}" && cpio -idmu --quiet)
     ;;
   *)
     echo "Unsupported package type: ${PACKAGE_TYPE}" >&2

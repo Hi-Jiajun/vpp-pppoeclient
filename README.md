@@ -1,100 +1,78 @@
 # 🚀 VPP PPPoE Client Plugin
 
+[![ci](https://img.shields.io/github/actions/workflow/status/Hi-Jiajun/vpp-pppoeclient/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Hi-Jiajun/vpp-pppoeclient/actions/workflows/ci.yml)
 [![stars](https://img.shields.io/github/stars/Hi-Jiajun/vpp-pppoeclient?style=flat-square&logo=github&label=stars)](https://github.com/Hi-Jiajun/vpp-pppoeclient/stargazers)
 [![forks](https://img.shields.io/github/forks/Hi-Jiajun/vpp-pppoeclient?style=flat-square&logo=github&label=forks)](https://github.com/Hi-Jiajun/vpp-pppoeclient/network/members)
 [![release](https://img.shields.io/github/v/release/Hi-Jiajun/vpp-pppoeclient?style=flat-square&label=release)](https://github.com/Hi-Jiajun/vpp-pppoeclient/releases/latest)
 [![license](https://img.shields.io/github/license/Hi-Jiajun/vpp-pppoeclient?style=flat-square&label=license)](./LICENSE)
 
-**A userspace PPPoE client plugin for the [FD.io VPP](https://fd.io/) dataplane** — RFC 2516 discovery & session lifecycle, PAP/CHAP-MD5 authentication, IPCP / IPv6CP negotiation, DHCPv6-PD, VLAN / QinQ / wildcard sub-interfaces and TCP MSS clamping. One process drives many concurrent PPPoE sessions.
+> **📄 源码在哪里 / Where is the source code?**
+> 当前 `main` 分支存放文档、许可证、打包脚本与 GitHub Actions 工作流；**插件 C 源码位于 [`master` 分支](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master)**（根目录即 `CMakeLists.txt`、`pppoeclient.c`、`node.c`、`pppox/` 等，完全对齐上游 VPP `src/plugins/pppoeclient/` 布局），日常开发与 FD.io Gerrit 上游评审同步自 [`Hi-Jiajun/vpp@feat/pr-pppoeclient`](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient/src/plugins/pppoeclient)。
 
-> **📄 Where is the source code?** This `main` branch holds the README, the packaging scripts and the CI workflows. **The plugin source tree lives on the [`master` branch](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master)** — its root is `CMakeLists.txt`, `pppoeclient.c`, `pppox/`, ... mirroring the upstream VPP `src/plugins/` layout. Development happens on [`Hi-Jiajun/vpp@feat/pr-pppoeclient`](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient/src/plugins/pppoeclient), the working branch for upstream FD.io Gerrit review.
->
-> 📘 **[English README →](./README_EN.md)**
+为 [FD.io VPP](https://fd.io/) 数据面设计的高性能用户态 PPPoE 客户端插件：完整实现 RFC 2516 PPPoE 发现与会话生命周期、PAP/CHAP-MD5 认证、IPCP / IPv6CP 双栈地址协商、DHCPv6 IA-NA / PD 前缀委派联动、VLAN / QinQ / 通配子接口自动学习与 TCP MSS Clamping。
 
-> 为 [FD.io VPP](https://fd.io/) 数据面设计的用户态 PPPoE 客户端插件。
-> 在 VPP 的高性能 vectorized packet processing 基础上完整实现 RFC 2516 PPPoE
-> 发现/会话生命周期、PAP/CHAP 认证、IPv4/IPv6 地址协商，单进程可管理大量并发 PPPoE 会话。
-
-🌏 [English README](./README_EN.md)
+🌏 **[English README →](./README_EN.md)**
 
 ---
 
 ## ✨ 核心特性
 
-- **用户态原生实现**：完全跑在 VPP 数据面，避开传统 `pppd` + kernel tunnel 的 context switch 开销
-- **单插件整合**：PPPoE 发现、PPPoX 控制面、PAP/CHAP-MD5 认证（最长支持 255 字节用户名/密码）、IPCP/IPv6CP 协商合并为 `pppoeclient_plugin.so`
-- **VLAN / QinQ 与通配子接口**：数据面支持单层 VLAN、QinQ（802.1ad/802.1q）及 wildcard / `default` 子接口的会话 VLAN 自动学习与 `O(1)` bihash 分发
-- **TCP MSS Clamping 与 MTU 上限协商**：自动修正 TCP MSS 避免分片，LCP/IPCP 按 `configured_mtu`（默认 1492）约束协商 MTU
-- **多实例并发**：每个 PPPoE 会话用独立 `sw-if-index` 虚拟接口承载，支持同时跑多路拨号
-- **DHCPv6-PD 集成**：通过 `vlib_get_plugin_symbol` 动态加载 `dhcp` 插件的 `*_get_runtime()` 接口，`show pppoe client detail` 直接展示 DHCPv6 IA-NA 地址和 PD 前缀租约状态（需宿主 VPP 含 `dhcp6_*_get_runtime` 导出补丁，见下方预编译包说明）
-- **会话持久化 + 可靠 PADT**：会话 ID 和 AC MAC 原子写入文件；进程退出时通过 raw AF_PACKET socket 直接发 PADT，不依赖 VPP 数据面路径，确保可靠断线
-- **一步创建与动态去配置**：`create pppoe client` 支持在创建时一步传入凭据、MTU/MRU、超时、默认路由与 DNS 参数；`set pppoe client` 支持 `no-use-peer-dns` / `no-add-default-route{,4,6}` 撤销并同步路由与 DNS 状态
-- **可观测性丰富**：`show pppoe client history` / `show pppoe client summary` / `show pppoe client detail` 暴露每条会话的状态机迁移、租约与关键事件
-- **退避、抖动与重拨冷却**：PADI/PADR 重试使用指数退避（cap 30s），鉴权失败或管理员重启触发可配置重拨冷却 `cooldown`（默认 35s，范围 `1..300` 秒），避免大量客户端同时重连风暴
-- **Host-Uniq-less 回退**：ISP 端未返回 host-uniq 时的智能回退匹配机制
-- **接口命名可控**：`create pppoe client ... name wan0` 指定业务语义名称，不局限于 VPP 自动分配的 `pppox0`
-- **完整测试套件**：[5247 行 Python 回归测试（97 个测试方法）](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py)，覆盖发现、会话、认证、路由/DNS、计数器与 CLI 全路径
-- **性能**：单核 27.8 Mpps PPPoE 转发，10G 网卡下 TCP 4 流 9.23 Gbps；详见 [性能基准测试](./docs/PERFORMANCE.md)
+- **用户态原生实现**：完全运行于 VPP 向量化数据面，避开传统 `pppd` + 内核隧道的上下文切换开销
+- **单插件整合**：PPPoE 发现、PPPoX 控制面、PAP/CHAP-MD5 认证（最长支持 255 字节用户名/密码）、LCP/IPCP/IPv6CP 协商统一打包为单一 `pppoeclient_plugin.so`
+- **VLAN / QinQ 与通配子接口**：原生支持单层 Dot1Q、双层 QinQ（`802.1ad` + `802.1q`）及 wildcard / `default` 子接口的会话 VLAN 自动学习与 `O(1)` bihash 分发，可与官方服务端 `pppoe_plugin.so` 和平共存
+- **TCP MSS Clamping 与 MTU 约束**：数据面自动按链路 L3 MTU 钳制 IPv4/IPv6 TCP SYN MSS 避免分片；普通 1500 MTU 以太网光猫场景建议显式配置 `mtu 1492 mru 1492`（未指定 `mtu` 时 LCP 默认按 1500 请求，MSS 兜底按 1492 计算）
+- **多实例并发拨号**：每条 PPPoE 会话映射独立虚拟接口（支持 `name wan0` 自定义业务接口名），单进程默认编译上限支持 **128 路**并发会话（`NUM_PPP = 128`，源码编译可按需调大）
+- **DHCPv6 IA-NA / PD 零耦合集成**：运行时通过 `vlib_get_plugin_symbol` 动态解析 `dhcp_plugin.so` 的导出符号，`show pppoe client detail` 与 Binary API 直接呈现公网 IPv6 地址与下游 PD 委派前缀租约状态
+- **会话持久化与退出可靠 PADT**：会话状态原子落盘；在 `rdma`、`af_packet`、`af_xdp` 等保留宿主机 Linux 内核 netdev 的驱动下，VPP 进程退出时直接经 raw `AF_PACKET` 套接字补发 PADT 确保局端即时释放在线状态（注：DPDK `vfio-pci` 直通网卡在宿主机内核无对应 netdev，退出阶段不发 raw PADT，但运行态 `del` / `stop` / `restart` 经 VPP 数据面发 PADT 不受影响）
+- **精细化退避、抖动与重拨冷却**：
+  - PADI 发现重试指数退避（`1s -> 2s -> 4s -> 8s -> 16s -> 30s`，上限 `30s`）；
+  - PADR 请求重试指数退避（`1s -> 2s -> 4s -> 8s`，上限 `8s`，超 7 次自动回退重新发现）；
+  - PAP/CHAP 鉴权失败独立指数退避（`30s -> 60s -> 120s -> 240s -> 300s`）；
+  - 非鉴权断线（对端 PADT / LCP Echo 超时 / 手动 `restart`）走可配置重拨冷却 `cooldown`（**默认 `30s`**，范围 `1..300s`），并支持全局抖动 `set pppoeclient backoff-jitter <0..0.5>` 消除重连风暴
+- **全维度可观测性**：内置每客户端与全局孤儿控制帧环形历史（`show pppoe client history / summary / debug`），支持按报文类型、采纳结果与无 `Host-Uniq` 回退匹配原因精准过滤
+- **完整回归测试与线速性能**：[5247 行 Python 回归测试（97 个测试方法）](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py)；单核转发 **27.78 Mpps**（PPPoE 路径仅 **36.4 cycles/包**），10G 网卡 4 流 TCP 实测 **9.23 Gbps**（详见 [性能基准测试](./docs/PERFORMANCE.md)）
 
-## 🏗️ 架构
+## 🏗️ 架构概览
 
 ```mermaid
 flowchart LR
   subgraph VPP["VPP Dataplane (userspace)"]
     direction TB
     HW["Physical NIC<br/>(DPDK / AF_XDP / RDMA)"]
-    PPPoE["PPPoE Client<br/>(discovery + session)"]
-    PPPoX["PPPoX Core<br/>(PPP / PAP / CHAP / IPCP)"]
-    PPPD["pppd-derived<br/>protocol stack"]
+    DISP["pppoeclient-dispatch<br/>(device-input arc)"]
+    PPPoE["PPPoE Client<br/>(discovery + session fastpath)"]
+    PPPoX["PPPoX & pppd Stack<br/>(LCP / PAP / CHAP / IPCP / IPv6CP)"]
     DHCP["DHCP Plugin<br/>(DHCPv6 IA-NA / PD)<br/><i>dynamic symbol load</i>"]
-    TUN["Virtual if<br/>(wan0 / ppp0)"]
+    TUN["Virtual P2P if<br/>(wan0 / pppox0)"]
   end
 
-  ISP["ISP BRAS<br/>(AC)"] <-- PADI/PADO/PADR/PADS --> PPPoE
+  ISP["ISP BRAS<br/>(AC)"] <-- "PADI/PADO/PADR/PADS<br/>+ PPPoE Session" --> HW
+  HW --> DISP --> PPPoE
   PPPoE <--> PPPoX
-  PPPoX --> PPPD
-  HW --> PPPoE
   PPPoX --> TUN
-  DHCP -. "get_runtime()" .-> PPPoE
-  TUN --> UPPER["Upper-layer traffic<br/>(ip4-unicast / ip6)"]
+  DHCP -. "dhcp6_*_runtime()" .-> PPPoE
+  TUN <--> UPPER["Upper-layer Routing & Linux-CP<br/>(ip4-unicast / ip6-unicast)"]
 ```
 
-- `pppoeclient_plugin.so` 单一 shared library，加载即启用所有能力
-- PPPoX 核的 PAP/CHAP/LCP/IPCP 来自 `pppd` 的协议实现，使用 OpenSSL `EVP_md5()`、VPP `<vppinfra/random.h>` 与单调时钟移植到 VPP 进程模型下
-- DHCPv6-PD 集成通过 `vlib_get_plugin_symbol` 在运行时按需加载 `dhcp_plugin.so` 的 `*_get_runtime()` 符号，不产生硬依赖
-- **控制面/数据面分工**：PPPoE 发现报文（`pppoeclient-discovery-input`）与 PPP 控制报文（`pppox-input`、FSM 状态机及定时器）通过 `vlib_handoff` 统一汇聚到 VPP 主线程（`thread 0`）运行；已建立会话的数据面转发（`pppoeclient-session-input` / `pppoeclient-session-output`、VLAN/QinQ 加解封装与 TCP MSS clamping）在各 worker 线程无锁并行执行
+- **控制面与数据面解耦**：PPPoE 发现帧（`pppoeclient-discovery-input`）与 PPP 控制帧（`pppox-input`、FSM 状态机及定时器）经 `vlib_handoff` 统一汇聚至 VPP 主线程（`thread 0`）处理；会话期 IPv4/IPv6 数据包（`pppoeclient-session-input` / `pppoeclient-session-output`、VLAN/QinQ 封装剥离与 TCP MSS 钳制）在各 Worker 线程无锁并行转发。
 
-## 🚀 Quick Start
+## 🚀 快速上手（Quick Start）
 
-### 1. 获取预编译包
+### 1. 获取并安装预编译包
 
-从 [Releases](https://github.com/Hi-Jiajun/vpp-pppoeclient/releases/latest) 下载你发行版对应的包：
+从 [Releases](https://github.com/Hi-Jiajun/vpp-pppoeclient/releases/latest) 下载对应发行版安装包（附带 `SHA256SUMS` 校验清单）：
 
-| 发行版 | 包格式 | 架构 |
-|---|---|---|
-| Ubuntu 22.04 | `.deb` | amd64 |
-| Ubuntu 24.04 | `.deb` | amd64 |
-| Debian 12 | `.deb` | amd64 |
-| Debian 13 | `.deb` | amd64 |
-| Fedora 43 | `.rpm` | x86_64 |
-| Rocky Linux 9 / RHEL 9 | `.rpm` | x86_64 |
-
-包命名格式：`vpp-pppoeclient-plugins-<vpp_ref>-<distro>.<arch>.{deb,rpm}`。
-`<vpp_ref>` 取自构建时 VPP 源码中最近的版本 tag（当前为 `v27.02-rc0`）。
-
-> **说明**：预编译包基于插件开发分支
-> [`Hi-Jiajun/vpp@feat/pr-pppoeclient`](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient)
-> 构建。该分支为当前官方 master + 3 个清晰拆分的 Gerrit 评审提交：
-> `src/vnet/interface.c` 无输出 TX 节点重命名守卫、`dhcp` 插件 `dhcp6_*_get_runtime` 导出，以及 `pppoeclient` 插件本体（另 Gerrit `45675` 的 DPDK 补丁已独立评审）。
-> 包文件名沿用最近的版本 tag `v27.02-rc0`，实际对应的分支快照记录在 Release 说明、包内 README 和包版本号里。
->
-> **宿主 VPP 需要同源**：请使用同一分支（或包含上述两项宿主补丁）构建的 `vpp` / `vpp-plugin-core`。
-> 若用纯官方 FDio master 构建的 VPP，插件仍能完成拨号，但 `show pppoe client detail`
-> 的 DHCPv6 段会显示 `<unavailable>`，重命名无输出 PPPoX 接口时也缺乏 `interface.c` 守卫保护。
-
-### 2. 安装
+| 发行版 | 包格式 | 架构 | 插件安装目录 |
+|---|---|---|---|
+| Ubuntu 22.04 / 24.04 | `.deb` | `amd64` | `/usr/lib/x86_64-linux-gnu/vpp_plugins` |
+| Debian 12 / 13 | `.deb` | `amd64` | `/usr/lib/x86_64-linux-gnu/vpp_plugins` |
+| Fedora 43 | `.rpm` | `x86_64` | `/usr/lib64/vpp_plugins` |
+| Rocky Linux 9 / RHEL 9 | `.rpm` | `x86_64` | `/usr/lib64/vpp_plugins` |
 
 ```bash
+# 校验 SHA-256（可选）
+sha256sum -c SHA256SUMS --ignore-missing
+
 # Debian / Ubuntu
 sudo apt install ./vpp-pppoeclient-plugins-v27.02-rc0-ubuntu24.04.amd64.deb
 
@@ -102,80 +80,173 @@ sudo apt install ./vpp-pppoeclient-plugins-v27.02-rc0-ubuntu24.04.amd64.deb
 sudo dnf install ./vpp-pppoeclient-plugins-v27.02-rc0-fedora43.x86_64.rpm
 ```
 
-预编译包依赖与 Release ref 对应的 VPP 运行时，请先安装**同源构建**的 `vpp` / `vpp-plugin-core`
-（即来自 `Hi-Jiajun/vpp@feat/pr-pppoeclient` 的构建）。
+> **宿主 VPP 版本匹配要求**：VPP 开发周期快照（如 `27.02-rc0~...`）不承诺跨提交插件 ABI 兼容。请搭配 Release 说明中标注的**同源提交**构建的 `vpp` / `vpp-plugin-core` 使用。
+> 目前无输出设备类重命名守卫（Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) / `068fd58dc6`）已正式合入官方 `FDio/vpp@master`；若直接基于未打 Gerrit [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) 补丁的纯官方主干编译，插件拨号与转发完全正常，仅 `show pppoe client detail` 中的 DHCPv6 运行态字段显示 `<unavailable>`。
 
-### 3. 起一条 PPPoE 拨号
+### 2. `/etc/vpp/startup.conf` 最小插件配置
 
-假设物理口是 `GigabitEthernet0/8/0`，ISP 提供用户名 `user@isp` + 密码 `secret`：
-
-```bash
-vppctl
-
-# 方式 A：一步创建并启动拨号（支持传入 name / 凭据 / MTU / 默认路由 / DNS）
-vpp# create pppoe client GigabitEthernet0/8/0 host-uniq 1 name wan0 username user@isp password secret use-peer-dns add-default-route
-
-# 方式 B：或先创建客户端，再用 set pppoe client 调整会话参数（支持 cooldown / mtu / no-* 取消标志）
-vpp# set pppoe client wan0 username user@isp password secret mtu 1492 cooldown 35 use-peer-dns add-default-route
-
-# 观察会话状态
-vpp# show pppoe client
-vpp# show pppoe client history
-vpp# show pppoe client detail    # 含 DHCPv6-PD 租约状态（需 dhcp 插件加载）
-
-# 删除会话
-vpp# create pppoe client GigabitEthernet0/8/0 host-uniq 1 del
+```conf
+plugins {
+  plugin pppoeclient_plugin.so { enable }
+  plugin dhcp_plugin.so { enable }      # 需要 DHCPv6 IA-NA / PD 时启用
+  plugin linux_cp_plugin.so { enable }  # 需要同步接口与路由至 Linux 内核时启用
+}
 ```
 
-上层运维操作都走 `create pppoe client` / `set pppoe client` / `show pppoe client ...` 这套 `pppoe client` 命名空间的 CLI；插件内部再驱动 `pppox` 控制面完成 LCP / PAP / CHAP / IPCP 协商，运维层面不需要直接碰 `pppox` 命令。
+### 3. 常见拨号与双栈网关实战配置
 
-完整 CLI 见源代码 [`pppoeclient.c`](https://github.com/Hi-Jiajun/vpp-pppoeclient/blob/master/pppoeclient.c)（`create pppoe client` 支持一步传入 `name`、`ac-name`、`service-name`、`username`、`password`、`mtu`、`mru`、`timeout`、`use-peer-dns`、`add-default-route{,4,6}`；`set pppoe client` 额外支持 `cooldown <1..300>` 及 `no-use-peer-dns`、`no-add-default-route{,4,6}`）。
+#### 场景 A：物理口一步拨号与在线调参
+
+> 注：`host-uniq` 必须为非 0 正整数（如 `1`）。
+
+```bash
+# 物理口置 UP 并一步创建拨号会话
+vppctl set interface state GigabitEthernet0/8/0 up
+vppctl create pppoe client GigabitEthernet0/8/0 host-uniq 1 name wan0 \
+  username user@isp password secret mtu 1492 mru 1492 use-peer-dns add-default-route
+
+# 运行时修改参数（例如将非鉴权断线重拨冷却从默认 30s 改为 45s，或关闭对端 DNS）
+vppctl set pppoe client wan0 cooldown 45 no-use-peer-dns
+
+# 查看会话概要、详情与控制帧历史
+vppctl show pppoe client
+vppctl show pppoe client detail
+vppctl show pppoe client history
+
+# 删除客户端
+vppctl create pppoe client GigabitEthernet0/8/0 host-uniq 1 del
+```
+
+#### 场景 B：单层 VLAN 与双层 QinQ 子接口拨号
+
+> **注意**：物理母口与创建出的 VLAN/QinQ 子接口**都必须执行 `set interface state <if> up`**，否则数据面会按 `LINK_DOWN` 丢弃发包。
+
+```bash
+# 单层 VLAN 100 拨号
+vppctl set interface state GigabitEthernet0/8/0 up
+vppctl create sub-interfaces GigabitEthernet0/8/0 100
+vppctl set interface state GigabitEthernet0/8/0.100 up
+vppctl create pppoe client GigabitEthernet0/8/0.100 host-uniq 1 name wan0 \
+  username user@isp password secret mtu 1492 mru 1492 use-peer-dns add-default-route
+
+# 双层 QinQ（外层 802.1ad S-VLAN 100 + 内层 802.1q C-VLAN 200）
+vppctl create sub-interfaces GigabitEthernet0/8/0 100 dot1ad inner-dot1q 200 exact-match
+vppctl set interface state GigabitEthernet0/8/0.100 up
+vppctl create pppoe client GigabitEthernet0/8/0.100 host-uniq 2 name wan-qinq \
+  username user2@isp password secret mtu 1492 mru 1492
+```
+
+#### 场景 C：IPv6CP + DHCPv6 IA-NA + DHCPv6-PD 家庭/企业双栈网关
+
+```bash
+# 1. 建立 PPPoE 双栈会话（add-default-route 同时启用 IPv4 与 IPv6 默认路由）
+vppctl create pppoe client GigabitEthernet0/8/0.100 host-uniq 1 name wan0 \
+  username user@isp password secret mtu 1492 mru 1492 use-peer-dns add-default-route
+
+# 2. 在 wan0 上请求 WAN 口 IPv6 地址（IA-NA）与下游委派前缀（IA-PD）
+vppctl dhcp6 client wan0
+vppctl dhcp6 pd client wan0 prefix group home-pd
+
+# 3. 将委派前缀自动分配给内网 LAN 口
+vppctl set interface state GigabitEthernet0/9/0 up
+vppctl set ip6 address GigabitEthernet0/9/0 prefix group home-pd ::1/64
+
+# 4. 一键查看 PPPoE 会话 + IPv6CP + DHCPv6 IA-NA/PD 完整状态
+vppctl show pppoe client detail
+```
+
+#### 场景 D：配合 `linux-cp` 映射 Linux 内核 `ppp0` 接口
+
+> **避坑提示**：`pppox` 属于三层点对点虚拟接口（非以太网设备类），创建 LCP 接口对时**必须显式附带 `tun` 关键字**，否则 `linux-cp` 默认尝试创建二层 TAP 会直接报错拒绝。
+
+```bash
+vppctl lcp create wan0 host-if ppp0 tun
+```
+
+---
+
+## 📖 CLI 与 Binary API 速查表
+
+以下全部命令中，`<id>|<if>` 均可传入客户端池索引（如 `0`）、PPPoX 接口名（如 `wan0`、`pppox0`）或承载口名称：
+
+| CLI 命令 | 用途说明 |
+|---|---|
+| `create pppoe client <if>\|sw-if-index <n> host-uniq <n> [name <ifname>] [ac-name <s>] [service-name <s>] [username <s>] [password <s>] [mtu <n>] [mru <n>] [timeout <n>] [use-peer-dns] [add-default-route\|add-default-route4\|add-default-route6] [del]` | 创建或删除 PPPoE 客户端实例 |
+| `set pppoe client <id>\|<if> [ac-name <s>\|any] [service-name <s>\|any] [username <s>] [password <s>] [mtu <n>] [mru <n>] [timeout <n>] [cooldown <1..300>] [[no-]use-peer-dns] [[no-]add-default-route{,4,6}]` | 在线更新凭据、过滤条件、冷却时长与路由/DNS 策略 |
+| `pppoe client restart <id>\|<if>` | 发送 PADT 断开当前会话并在冷却后重新拨号（亦可唤醒已 `stop` 的客户端） |
+| `pppoe client stop <id>\|<if>` | 发送 PADT 主动下线并停留在管理静默态 |
+| `show pppoe client` / `show pppoe client detail` | 查看全部客户端摘要表 / 含 IPv4、IPv6CP、DHCPv6 IA-NA/PD 的完整详情 |
+| `show pppoe client debug [<id>\|<if>\|orphan] [...]` | 查看底层 `LCP/IPCP/IPv6CP` FSM 状态、协商 MTU/MRU、会话 VLAN 标签栈与原始 TLV |
+| `show pppoe client history [<id>\|<if>\|orphan] [max-events <n>] [code pado\|pads\|padt] [parse-errors-only] [disposition ...] [match-reason ...]` | 按多维条件过滤查看最近控制报文逐条事件记录 |
+| `show pppoe client summary [<id>\|<if>\|orphan] [...]` | 查看控制面收发统计与匹配归因汇总 |
+| `clear pppoe client history <id>\|<if>\|orphan\|all` | 清空指定客户端、孤儿帧或全部控制历史记录 |
+| `show pppoe client mtu` / `dns` / `session-time` / `backoff` | 专项巡检协商 MTU、对端 DNS、在线时长累计与退避冷却倒计时 |
+| `clear pppoe client backoff {<id>\|<if>\|all} [immediate]` | 重置连续鉴权失败退避计数（加 `immediate` 立即重发 PADI） |
+| `set pppoeclient backoff-jitter <0..0.5>` | 设置全局退避随机抖动比例（注意此命令关键字为连写 `pppoeclient`） |
+
+**Binary API（`pppoeclient.api` `1.0.0`，安装于 `/usr/share/vpp/api/plugins/pppoeclient.api.json`）**：
+提供 `pppoeclient_add_del`、`pppoeclient_set_options`、`pppoeclient_session_action`（`RESTART` / `STOP` / `OPEN`）、`pppoeclient_dump` / `pppoeclient_details`、`pppoeclient_control_history_dump` / `pppoeclient_control_history_clear` 共 5 组 RPC，可直接通过 GoVPP、Python `vpp_papi` 或 C VAPI 驱动。
+
+---
 
 ## 🧱 从源码编译
 
-插件源码与 FD.io VPP 的 `src/plugins/` 目录布局一致，可以直接叠放到任意 VPP 检出树里编译：
+插件源码与上游 VPP `src/plugins/pppoeclient/` 完全同构，可直接叠放入任意 VPP 源码树编译：
 
 ```bash
-# 假设已有 FD.io VPP 源码树在 ~/src/vpp
+# 假设已有 FD.io VPP 检出树位于 ~/src/vpp
 git clone -b master https://github.com/Hi-Jiajun/vpp-pppoeclient.git
-rsync -a vpp-pppoeclient/ ~/src/vpp/src/plugins/pppoeclient/
+rsync -a --exclude='.git' vpp-pppoeclient/ ~/src/vpp/src/plugins/pppoeclient/
 
 cd ~/src/vpp
 make install-dep
-make build-release VPP_EXTRA_CMAKE_ARGS='-DVPP_PLUGINS="ppp,dhcp,pppoeclient"'
+
+# 方式 A：极速构建（仅编译核心库与 ppp/dhcp/pppoeclient 插件，跳过外部 DPDK/RDMA 驱动构建，约 2 分钟）
+cmake -G Ninja -S src -B build-plugin -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_SKIP_RPATH=ON \
+  -DVPP_PLUGINS="ppp;dhcp;pppoeclient" \
+  -DVPP_DRIVERS=none -DVPP_CRYPTO_ENGINES=none -DVPP_TOOLS=none -DVPP_TESTS=none
+cmake --build build-plugin
+
+# 方式 B：完整 VPP 构建或调用本仓脚本一键产出 deb/rpm
+# 参见 ./scripts/build-binary-packages.sh --help
 ```
 
-构建产物 `build-root/.../vpp_plugins/pppoeclient_plugin.so` 即可被 VPP 加载。
+> `master` 分支仅镜像插件源码子树；许可证与合规文件（[`LICENSE`](./LICENSE)、[`NOTICE`](./NOTICE)、[`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)）位于 `main` 分支，再分发源码或二进制包时请一并保留。
 
-或者参考本仓 [`scripts/build-binary-packages.sh`](./scripts/build-binary-packages.sh) 的 `fpm` 打包流程，一键出 deb/rpm。
+---
 
-> `master` 分支只镜像插件源码；许可证文件（[`LICENSE`](./LICENSE)、[`NOTICE`](./NOTICE)、
-> [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)）都在 `main` 分支——再分发源码或二进制时请一并保留。
+## 🗂️ 双分支仓库结构与上游 Gerrit 进度
 
-## 🗂️ 仓库结构
+本仓库采用**双分支布局**解耦发布工程与纯代码历史：
 
-这个仓库使用**双分支布局**分离"发布产物"和"代码历史"：
+```text
+main 分支（工程门面与自动化打包）          master 分支（纯插件源码子树，对齐 VPP src/plugins/pppoeclient）
+├── .github/workflows/                   ├── CMakeLists.txt / FEATURE.yaml / PROVENANCE.md
+│   ├── ci.yml                           ├── pppoeclient.api / pppoeclient_api.c
+│   ├── mirror-from-upstream.yml         ├── pppoeclient.h / pppoeclient.c / node.c
+│   └── auto-release.yml                 └── pppox/
+├── scripts/                                 ├── pppox.h / pppox.c / node.c / cli.c
+│   ├── build-binary-packages.sh             └── pppd/ (LCP, PAP, CHAP-MD5, IPCP, IPv6CP, FSM)
+│   ├── verify-prebuilt-package.sh
+│   └── get-latest-fdio-stable-tag.sh
+├── docs/PERFORMANCE{,_EN}.md
+└── LICENSE / NOTICE / THIRD_PARTY_LICENSES.md
+```
 
-| 分支 | 内容 | 作用 |
+### FD.io Gerrit 上游合入进度
+
+| Gerrit CL | 模块与主题 | 当前状态 |
 |---|---|---|
-| `main`（当前） | README、LICENSE、打包脚本、GitHub Actions workflows | 仓库门面 + 发布工具链 |
-| [`master`](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master) | **插件源代码本身**（根目录就是 `CMakeLists.txt`、`pppoeclient.c`……） | 完整开发历史，commit 对齐上游 vpp fork |
+| [`#45673`](https://gerrit.fd.io/r/c/vpp/+/45673) | `vppinfra: zero-initialize crypto contexts with const members` | **MERGED** (`da090867b2`) |
+| [`#45674`](https://gerrit.fd.io/r/c/vpp/+/45674) | `dhcp: export DHCPv6 runtime state for PPPoE observability` | **MERGED** (`0a143dac63`) |
+| [`#45677`](https://gerrit.fd.io/r/c/vpp/+/45677) | `linux-cp: tolerate missing neighbor on delete` | **MERGED** (`710b0bea14`) |
+| [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) | `interface: skip tx node rename for no-output device classes` | **MERGED** (`068fd58dc6`) |
+| [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) | `dhcp: export DHCPv6 runtime state getters` | **OPEN**（`Verified+1`，待合入） |
+| [`#45678`](https://gerrit.fd.io/r/c/vpp/+/45678) | `pppoeclient: add PPPoE client plugin` | **OPEN**（`Verified+1`，插件主评审单） |
+| [`#45675`](https://gerrit.fd.io/r/c/vpp/+/45675) / [`#47281`](https://gerrit.fd.io/r/c/vpp/+/47281) | DPDK MFIB 日志降级 / DHCPv6-PD 无 Link-Local 崩溃修复 | **OPEN**（独立关联补丁） |
 
-**想看真正的代码?请切到 [`master` 分支](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master)** ——
-那里每个 commit 都是在上游 `Hi-Jiajun/vpp@feat/pr-pppoeclient` 分支上开发 pppoeclient 时留下的真实足迹。
-
-## 🔄 与上游 VPP 的关系
-
-插件在 [Hi-Jiajun/vpp@feat/pr-pppoeclient](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient/src/plugins/pppoeclient) 中持续开发，该分支也是向 FD.io Gerrit 上游 review 的工作分支。
-
-本仓 `master` 分支通过 GitHub Actions workflow [`mirror-from-upstream.yml`](./.github/workflows/mirror-from-upstream.yml) 每日自动：
-
-1. Clone 上游 `Hi-Jiajun/vpp@feat/pr-pppoeclient`
-2. 运行 `git subtree split --prefix=src/plugins/pppoeclient`，提取只含插件子树的 commit 历史
-3. 若上游有更新，force-push 至本仓 `master`，并触发 [`auto-release.yml`](./.github/workflows/auto-release.yml) 矩阵打包发新 Release
-
-**结果**：`master` 分支的 commit 历史 = 在 vpp fork 里开发 pppoeclient 的真实 commit 序列，
-author、date、message 与上游一致。
+[`mirror-from-upstream.yml`](./.github/workflows/mirror-from-upstream.yml) 每日自动从开发分支提取 `src/plugins/pppoeclient` 子树提交同步至 `master`，并在源码变更时自动触发 [`auto-release.yml`](./.github/workflows/auto-release.yml) 构建发布 6 发行版预编译包。
 
 ## 💖 赞助 <sub>Sponsor</sub>
 
@@ -186,12 +257,9 @@ author、date、message 与上游一致。
 
 ## 📜 License
 
-代码主体 [Apache-2.0](./LICENSE)（许可证正文保持官方原文；本仓的版权声明与混合许可说明见 [`NOTICE`](./NOTICE)）。
+仓库自有代码采用 [Apache-2.0](./LICENSE) 许可（版权归属与混合许可说明见 [`NOTICE`](./NOTICE)）。
 
-PPPoX 核内的 pppd 派生文件保留原始 BSD / mixed 协议（`BSD-Attribution-HPND-disclaimer`、
-`Mackerras-3-Clause`、`Mackerras-3-Clause-acknowledgment`），条款正文汇总在
-[`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)，与 master 分支 `pppox/pppd/`
-下各文件头逐字一致。
+PPPoX 核内移植自上游 `pppd` 的协议实现文件（`pppox/pppd/`）保留各自原始的宽松 BSD / 混合许可证（`BSD-Attribution-HPND-disclaimer`、`HPND-INRIA-IMAG`、`Mackerras-3-Clause`、`Mackerras-3-Clause-acknowledgment`），代表性原始版权与免责声明完整收录于 [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)。
 
 ---
 

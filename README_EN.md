@@ -1,37 +1,36 @@
 # 🚀 VPP PPPoE Client Plugin
 
+[![ci](https://img.shields.io/github/actions/workflow/status/Hi-Jiajun/vpp-pppoeclient/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Hi-Jiajun/vpp-pppoeclient/actions/workflows/ci.yml)
 [![stars](https://img.shields.io/github/stars/Hi-Jiajun/vpp-pppoeclient?style=flat-square&logo=github&label=stars)](https://github.com/Hi-Jiajun/vpp-pppoeclient/stargazers)
 [![forks](https://img.shields.io/github/forks/Hi-Jiajun/vpp-pppoeclient?style=flat-square&logo=github&label=forks)](https://github.com/Hi-Jiajun/vpp-pppoeclient/network/members)
 [![release](https://img.shields.io/github/v/release/Hi-Jiajun/vpp-pppoeclient?style=flat-square&label=release)](https://github.com/Hi-Jiajun/vpp-pppoeclient/releases/latest)
 [![license](https://img.shields.io/github/license/Hi-Jiajun/vpp-pppoeclient?style=flat-square&label=license)](./LICENSE)
 
-> **📄 Where is the source code?** This `main` branch holds the README, the packaging scripts and the CI workflows. **The plugin source tree lives on the [`master` branch](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master)** — its root is `CMakeLists.txt`, `pppoeclient.c`, `pppox/`, ... mirroring the upstream VPP `src/plugins/` layout. Development happens on [`Hi-Jiajun/vpp@feat/pr-pppoeclient`](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient/src/plugins/pppoeclient), the working branch for upstream FD.io Gerrit review.
+> **📄 Where is the source code?**
+> This `main` branch holds the documentation, license notices, packaging scripts, and GitHub Actions workflows. **The plugin C source tree lives on the [`master` branch](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master)** (its root is `CMakeLists.txt`, `pppoeclient.c`, `node.c`, `pppox/`, mirroring VPP's `src/plugins/pppoeclient/` layout), automatically synced from [`Hi-Jiajun/vpp@feat/pr-pppoeclient`](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient/src/plugins/pppoeclient) for FD.io Gerrit review.
 
-> A userspace PPPoE client plugin for the [FD.io VPP](https://fd.io/) dataplane.
-> Implements RFC 2516 discovery, session lifecycle, PAP/CHAP authentication,
-> and IPv4/IPv6 address negotiation on top of VPP's vectorized packet
-> processing — a single process can drive many concurrent PPPoE sessions.
+A high-performance userspace PPPoE client plugin for the [FD.io VPP](https://fd.io/) dataplane — implementing RFC 2516 discovery and session lifecycle, PAP/CHAP-MD5 authentication, IPCP / IPv6CP dual-stack negotiation, DHCPv6 IA-NA / PD prefix delegation observability, VLAN / QinQ / wildcard sub-interface auto-learning, and TCP MSS clamping.
 
-🌏 [中文 README](./README.md)
+🌏 **[中文 README →](./README.md)**
 
 ---
 
 ## ✨ Highlights
 
-- **Userspace-native**: runs entirely inside the VPP dataplane, avoiding the context-switch overhead of the classic `pppd` + kernel tunnel design
-- **Single consolidated plugin**: PPPoE discovery, the PPPoX core, PAP/CHAP-MD5 (credentials up to 255 bytes), IPCP / IPv6CP are all shipped as one `pppoeclient_plugin.so`
-- **VLAN / QinQ & wildcard sub-interfaces**: native single-tag VLAN, QinQ (`802.1ad`/`802.1q`), and wildcard / `default` sub-interface session VLAN auto-learning with `O(1)` bihash dispatch
-- **TCP MSS clamping & MTU cap**: automatic TCP MSS correction to avoid fragmentation, plus LCP/IPCP negotiated MTU capped at `configured_mtu` (default 1492)
-- **Concurrent sessions**: every PPPoE session is carried by a dedicated `sw-if-index` virtual interface, so many dial-ups run in parallel
-- **DHCPv6-PD integration**: dynamically loads `dhcp` plugin's `*_get_runtime()` symbols via `vlib_get_plugin_symbol`; `show pppoe client detail` displays DHCPv6 IA-NA address and PD prefix lease state (requires the `dhcp6_*_get_runtime` export patch in the host VPP — see the prebuilt package notes)
-- **Session persistence + reliable PADT**: session ID and AC MAC written atomically to a file; on exit a PADT is sent via raw AF_PACKET socket directly, independent of the VPP datapath
-- **Single-step creation & live option clearing**: `create pppoe client` accepts credentials, MTU/MRU, timeout, route and DNS options in one step; `set pppoe client` supports `no-use-peer-dns` and `no-add-default-route{,4,6}` with runtime route/DNS sync
-- **Observability**: `show pppoe client history` / `show pppoe client summary` / `show pppoe client detail` expose per-session state machine transitions, leases and key events
-- **Backoff, jitter & rediscovery cooldown**: PADI/PADR retries use exponential backoff (cap 30s) and auth-failure / admin restarts enforce configurable `cooldown` (default 35s, range `1..300` s) to avoid reconnection storms
-- **Host-Uniq-less fallback**: intelligent fallback matching when ISP does not return host-uniq
-- **User-assignable interface names**: `create pppoe client ... name wan0` assigns a business-meaningful name instead of the auto-assigned `pppox0`
-- **Full test suite**: [5247-line Python regression tests (97 test methods)](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py) covering discovery, session, auth, routes/DNS, counters and CLI
-- **Performance**: 27.8 Mpps single-core PPPoE forwarding, 9.23 Gbps TCP with 4 streams on a 10G NIC — see [Performance Benchmarks](./docs/PERFORMANCE_EN.md)
+- **Userspace-native**: runs entirely inside VPP's vectorized dataplane, eliminating the context-switch overhead of classic `pppd` + kernel tunnel setups
+- **Single consolidated plugin**: PPPoE discovery, the PPPoX control plane, PAP/CHAP-MD5 (credentials up to 255 bytes), and LCP/IPCP/IPv6CP ship as a single `pppoeclient_plugin.so`
+- **VLAN / QinQ & wildcard sub-interfaces**: native single-tag Dot1Q, double-tag QinQ (`802.1ad` + `802.1q`), and wildcard / `default` sub-interface session VLAN auto-learning with `O(1)` bihash dispatch; coexists cleanly with VPP's server-side `pppoe_plugin.so`
+- **TCP MSS clamping & MTU control**: clamps IPv4/IPv6 TCP SYN MSS in the dataplane to prevent fragmentation; on standard 1500-MTU Ethernet WAN links, pass `mtu 1492 mru 1492` explicitly (when `mtu` is omitted, LCP defaults to 1500 while TCP MSS fallback uses 1492)
+- **Concurrent multi-session dialling**: each PPPoE session creates a dedicated virtual interface (customizable via `name wan0`), supporting up to **128 concurrent sessions** per process by default (`NUM_PPP = 128`, tunable at compile time)
+- **Decoupled DHCPv6 IA-NA / PD integration**: resolves `dhcp_plugin.so` runtime symbols dynamically via `vlib_get_plugin_symbol` with zero hard link-time dependency, exposing WAN IPv6 addresses and delegated prefixes directly in `show pppoe client detail` and Binary API dumps
+- **Session persistence & reliable exit PADT**: persists session ID and AC MAC atomically; on drivers backed by a host Linux netdev (`rdma`, `af_packet`, `af_xdp`), VPP exit transmits raw `AF_PACKET` PADT frames directly so ISP BRAS peers release sessions immediately (note: DPDK `vfio-pci` interfaces have no host kernel netdev during process teardown, while runtime `del` / `stop` / `restart` always send PADT through the VPP dataplane)
+- **Granular backoff, jitter & rediscovery cooldown**:
+  - PADI discovery exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`, cap `30s`);
+  - PADR request exponential backoff (`1s -> 2s -> 4s -> 8s`, cap `8s`, falling back to discovery after 7 retries);
+  - Dedicated PAP/CHAP auth-failure exponential backoff (`30s -> 60s -> 120s -> 240s -> 300s`);
+  - Configurable `cooldown` (**default `30s`**, range `1..300s`) for non-auth disconnects (peer PADT, LCP Echo timeout, operator `restart`), plus global `set pppoeclient backoff-jitter <0..0.5>` to prevent reconnection storms
+- **Rich observability**: per-client and orphan control-frame ring buffers (`show pppoe client history / summary / debug`) filterable by code, disposition, parse error, and Host-Uniq-less fallback match reason
+- **Comprehensive tests & line-rate performance**: [5247-line Python regression suite (97 test methods)](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py); **27.78 Mpps** single-core forwarding (**36.4 cycles/packet** for the PPPoE path) and **9.23 Gbps** 4-stream TCP over 10G — see [Performance Benchmarks](./docs/PERFORMANCE_EN.md)
 
 ## 🏗️ Architecture
 
@@ -40,61 +39,40 @@ flowchart LR
   subgraph VPP["VPP Dataplane (userspace)"]
     direction TB
     HW["Physical NIC<br/>(DPDK / AF_XDP / RDMA)"]
-    PPPoE["PPPoE Client<br/>(discovery + session)"]
-    PPPoX["PPPoX Core<br/>(PPP / PAP / CHAP / IPCP)"]
-    PPPD["pppd-derived<br/>protocol stack"]
+    DISP["pppoeclient-dispatch<br/>(device-input arc)"]
+    PPPoE["PPPoE Client<br/>(discovery + session fastpath)"]
+    PPPoX["PPPoX & pppd Stack<br/>(LCP / PAP / CHAP / IPCP / IPv6CP)"]
     DHCP["DHCP Plugin<br/>(DHCPv6 IA-NA / PD)<br/><i>dynamic symbol load</i>"]
-    TUN["Virtual if<br/>(wan0 / ppp0)"]
+    TUN["Virtual P2P if<br/>(wan0 / pppox0)"]
   end
 
-  ISP["ISP BRAS<br/>(AC)"] <-- PADI/PADO/PADR/PADS --> PPPoE
+  ISP["ISP BRAS<br/>(AC)"] <-- "PADI/PADO/PADR/PADS<br/>+ PPPoE Session" --> HW
+  HW --> DISP --> PPPoE
   PPPoE <--> PPPoX
-  PPPoX --> PPPD
-  HW --> PPPoE
   PPPoX --> TUN
-  DHCP -. "get_runtime()" .-> PPPoE
-  TUN --> UPPER["Upper-layer traffic<br/>(ip4-unicast / ip6)"]
+  DHCP -. "dhcp6_*_runtime()" .-> PPPoE
+  TUN <--> UPPER["Upper-layer Routing & Linux-CP<br/>(ip4-unicast / ip6-unicast)"]
 ```
 
-- Single shared library `pppoeclient_plugin.so`; loading it enables every capability
-- PAP / CHAP / LCP / IPCP are ported from `pppd` using OpenSSL `EVP_md5()`, VPP `<vppinfra/random.h>` and monotonic timers under VPP's process/graph model
-- DHCPv6-PD integration loads `dhcp_plugin.so` symbols at runtime via `vlib_get_plugin_symbol`, creating no hard link-time dependency
-- **Control/dataplane split**: PPPoE discovery (`pppoeclient-discovery-input`) and PPP control packets (`pppox-input`, FSM state machines and timers) hand off via `vlib_handoff` to the VPP main thread (`thread 0`), while established session forwarding (`pppoeclient-session-input` / `pppoeclient-session-output`, VLAN/QinQ encap/decap and TCP MSS clamping) runs locklessly in parallel on worker threads
+- **Control/dataplane split**: PPPoE discovery (`pppoeclient-discovery-input`) and PPP control packets (`pppox-input`, FSM state machines, and timers) hand off via `vlib_handoff` to the VPP main thread (`thread 0`), while established session traffic (`pppoeclient-session-input` / `pppoeclient-session-output`, VLAN/QinQ encap/decap, and TCP MSS clamping) runs locklessly in parallel across worker threads.
 
 ## 🚀 Quick Start
 
-### 1. Grab a prebuilt package
+### 1. Install a prebuilt package
 
-Pick a package for your distribution from [Releases](https://github.com/Hi-Jiajun/vpp-pppoeclient/releases/latest):
+Download the package for your distribution (alongside `SHA256SUMS`) from [Releases](https://github.com/Hi-Jiajun/vpp-pppoeclient/releases/latest):
 
-| Distro | Format | Arch |
-|---|---|---|
-| Ubuntu 22.04 | `.deb` | amd64 |
-| Ubuntu 24.04 | `.deb` | amd64 |
-| Debian 12 | `.deb` | amd64 |
-| Debian 13 | `.deb` | amd64 |
-| Fedora 43 | `.rpm` | x86_64 |
-| Rocky Linux 9 / RHEL 9 | `.rpm` | x86_64 |
-
-Package naming: `vpp-pppoeclient-plugins-<vpp_ref>-<distro>.<arch>.{deb,rpm}`.
-`<vpp_ref>` is the nearest version tag in the VPP source used for the build (currently `v27.02-rc0`).
-
-> **Note**: prebuilt packages are built from the plugin development branch
-> [`Hi-Jiajun/vpp@feat/pr-pppoeclient`](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient).
-> That branch carries current official master plus a clean 3-commit Gerrit stack:
-> the no-output TX node rename guard in `src/vnet/interface.c`, `dhcp6_*_get_runtime`
-> exports in the `dhcp` plugin, and the `pppoeclient` plugin (Gerrit `45675` for DPDK is
-> reviewed independently). The package filename keeps the nearest version tag (`v27.02-rc0`);
-> the actual branch snapshot is recorded in the release notes, package README and package version string.
->
-> **The host VPP must match**: install a `vpp` / `vpp-plugin-core` built from the same branch (or
-> carrying the two host-side patches). With a plain official-FDio-master VPP the plugin still brings
-> up sessions, but the DHCPv6 section of `show pppoe client detail` reports `<unavailable>` and
-> renaming a no-output PPPoX interface lacks the `interface.c` guard.
-
-### 2. Install
+| Distribution | Format | Arch | Plugin install path |
+|---|---|---|---|
+| Ubuntu 22.04 / 24.04 | `.deb` | `amd64` | `/usr/lib/x86_64-linux-gnu/vpp_plugins` |
+| Debian 12 / 13 | `.deb` | `amd64` | `/usr/lib/x86_64-linux-gnu/vpp_plugins` |
+| Fedora 43 | `.rpm` | `x86_64` | `/usr/lib64/vpp_plugins` |
+| Rocky Linux 9 / RHEL 9 | `.rpm` | `x86_64` | `/usr/lib64/vpp_plugins` |
 
 ```bash
+# Optional checksum verification
+sha256sum -c SHA256SUMS --ignore-missing
+
 # Debian / Ubuntu
 sudo apt install ./vpp-pppoeclient-plugins-v27.02-rc0-ubuntu24.04.amd64.deb
 
@@ -102,80 +80,173 @@ sudo apt install ./vpp-pppoeclient-plugins-v27.02-rc0-ubuntu24.04.amd64.deb
 sudo dnf install ./vpp-pppoeclient-plugins-v27.02-rc0-fedora43.x86_64.rpm
 ```
 
-The package depends on a matching VPP runtime (`vpp` / `vpp-plugin-core`) built from the same branch
-(`Hi-Jiajun/vpp@feat/pr-pppoeclient`).
+> **Host VPP ABI matching**: VPP development snapshots (`27.02-rc0~...`) do not guarantee binary plugin ABI stability across commits. Install `vpp` / `vpp-plugin-core` built from the **matching VPP commit** listed in the release notes.
+> The no-output TX node rename guard (Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) / `068fd58dc6`) is already merged in official `FDio/vpp@master`. When built against plain upstream master without pending Gerrit [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868), PPPoE dialling and forwarding work normally and only the DHCPv6 runtime section in `show pppoe client detail` reports `<unavailable>`.
 
-### 3. Bring up a PPPoE session
+### 2. Minimal `/etc/vpp/startup.conf`
 
-Assume the physical port is `GigabitEthernet0/8/0`, with credentials `user@isp` / `secret`:
-
-```bash
-vppctl
-
-# Option A: Create and start dialling in one step (name / auth / MTU / routes / DNS)
-vpp# create pppoe client GigabitEthernet0/8/0 host-uniq 1 name wan0 username user@isp password secret use-peer-dns add-default-route
-
-# Option B: Create first, then update parameters (supports cooldown / mtu / no-* clear flags)
-vpp# set pppoe client wan0 username user@isp password secret mtu 1492 cooldown 35 use-peer-dns add-default-route
-
-# Inspect the session
-vpp# show pppoe client
-vpp# show pppoe client history
-vpp# show pppoe client detail    # includes DHCPv6-PD lease state (requires dhcp plugin)
-
-# Delete the session
-vpp# create pppoe client GigabitEthernet0/8/0 host-uniq 1 del
+```conf
+plugins {
+  plugin pppoeclient_plugin.so { enable }
+  plugin dhcp_plugin.so { enable }      # optional: required for DHCPv6 IA-NA / PD
+  plugin linux_cp_plugin.so { enable }  # optional: mirror interfaces/routes into Linux
+}
 ```
 
-All operator-facing actions live in the `pppoe client` CLI namespace — `create pppoe client` / `set pppoe client` / `show pppoe client ...`. The plugin drives the internal `pppox` control plane (LCP / PAP / CHAP / IPCP); operators do not need to touch `pppox` commands directly.
+### 3. Practical Gateway Configuration Recipes
 
-Full CLI surface is in [`pppoeclient.c`](https://github.com/Hi-Jiajun/vpp-pppoeclient/blob/master/pppoeclient.c) — `create pppoe client` accepts `name`, `ac-name`, `service-name`, `username`, `password`, `mtu`, `mru`, `timeout`, `use-peer-dns`, `add-default-route{,4,6}`; `set pppoe client` also supports `cooldown <1..300>`, `no-use-peer-dns`, and `no-add-default-route{,4,6}`.
+#### Recipe A: Single-step physical interface dial-up & live tuning
 
-## 🧱 Build from source
+> Note: `host-uniq` must be a non-zero positive integer (for example `1`).
 
-The plugin tree mirrors the FD.io VPP `src/plugins/` layout and can be dropped into any VPP checkout:
+```bash
+# Bring the parent interface up and dial in one command
+vppctl set interface state GigabitEthernet0/8/0 up
+vppctl create pppoe client GigabitEthernet0/8/0 host-uniq 1 name wan0 \
+  username user@isp password secret mtu 1492 mru 1492 use-peer-dns add-default-route
+
+# Live update options (e.g. change non-auth cooldown from default 30s to 45s)
+vppctl set pppoe client wan0 cooldown 45 no-use-peer-dns
+
+# Inspect session state and control history
+vppctl show pppoe client
+vppctl show pppoe client detail
+vppctl show pppoe client history
+
+# Delete the client
+vppctl create pppoe client GigabitEthernet0/8/0 host-uniq 1 del
+```
+
+#### Recipe B: Single-VLAN & double-tag QinQ sub-interface dial-up
+
+> **Important**: Both the parent port and the VLAN/QinQ sub-interface **must be set `up`** (`set interface state <if> up`), otherwise outbound frames are dropped with `LINK_DOWN`.
+
+```bash
+# Single Dot1Q VLAN 100
+vppctl set interface state GigabitEthernet0/8/0 up
+vppctl create sub-interfaces GigabitEthernet0/8/0 100
+vppctl set interface state GigabitEthernet0/8/0.100 up
+vppctl create pppoe client GigabitEthernet0/8/0.100 host-uniq 1 name wan0 \
+  username user@isp password secret mtu 1492 mru 1492 use-peer-dns add-default-route
+
+# Double-tag QinQ (outer 802.1ad S-VLAN 100 + inner 802.1q C-VLAN 200)
+vppctl create sub-interfaces GigabitEthernet0/8/0 100 dot1ad inner-dot1q 200 exact-match
+vppctl set interface state GigabitEthernet0/8/0.100 up
+vppctl create pppoe client GigabitEthernet0/8/0.100 host-uniq 2 name wan-qinq \
+  username user2@isp password secret mtu 1492 mru 1492
+```
+
+#### Recipe C: Dual-stack IPv6CP + DHCPv6 IA-NA + DHCPv6-PD gateway
+
+```bash
+# 1. Dial dual-stack PPPoE (add-default-route installs both IPv4 and IPv6 default routes)
+vppctl create pppoe client GigabitEthernet0/8/0.100 host-uniq 1 name wan0 \
+  username user@isp password secret mtu 1492 mru 1492 use-peer-dns add-default-route
+
+# 2. Request WAN IPv6 address (IA-NA) and delegated prefix (IA-PD) on wan0
+vppctl dhcp6 client wan0
+vppctl dhcp6 pd client wan0 prefix group home-pd
+
+# 3. Assign a /64 from the delegated prefix group onto a downstream LAN interface
+vppctl set interface state GigabitEthernet0/9/0 up
+vppctl set ip6 address GigabitEthernet0/9/0 prefix group home-pd ::1/64
+
+# 4. View unified PPPoE + IPv6CP + DHCPv6 IA-NA/PD lease status
+vppctl show pppoe client detail
+```
+
+#### Recipe D: Mirroring `wan0` into Linux via `linux-cp`
+
+> **Pitfall note**: Because `pppox` is a Layer-3 point-to-point interface class rather than Ethernet, **you must pass `tun`** to `lcp create` (omitting `tun` attempts to create an Ethernet TAP and fails).
+
+```bash
+vppctl lcp create wan0 host-if ppp0 tun
+```
+
+---
+
+## 📖 CLI & Binary API Reference
+
+Across all commands below, `<id>|<if>` accepts a client pool index (`0`), a PPPoX interface name (`wan0`, `pppox0`), or the bound Ethernet/sub-interface name:
+
+| CLI Command | Description |
+|---|---|
+| `create pppoe client <if>\|sw-if-index <n> host-uniq <n> [name <ifname>] [ac-name <s>] [service-name <s>] [username <s>] [password <s>] [mtu <n>] [mru <n>] [timeout <n>] [use-peer-dns] [add-default-route\|add-default-route4\|add-default-route6] [del]` | Create or delete a PPPoE client session |
+| `set pppoe client <id>\|<if> [ac-name <s>\|any] [service-name <s>\|any] [username <s>] [password <s>] [mtu <n>] [mru <n>] [timeout <n>] [cooldown <1..300>] [[no-]use-peer-dns] [[no-]add-default-route{,4,6}]` | Update credentials, AC/service filters, cooldown, or route/DNS flags live |
+| `pppoe client restart <id>\|<if>` | Send PADT and redial after cooldown (also wakes a previously `stop`ped client) |
+| `pppoe client stop <id>\|<if>` | Send PADT and hold the client administratively stopped |
+| `show pppoe client` / `show pppoe client detail` | Show compact session table / full IPv4, IPv6CP, and DHCPv6 IA-NA/PD details |
+| `show pppoe client debug [<id>\|<if>\|orphan] [...]` | Show low-level `LCP/IPCP/IPv6CP` FSM states, negotiated MTU/MRU, learned VLAN stack, and raw TLV hex |
+| `show pppoe client history [<id>\|<if>\|orphan] [max-events <n>] [code pado\|pads\|padt] [parse-errors-only] [disposition ...] [match-reason ...]` | Inspect recent control/discovery events with multi-field filters |
+| `show pppoe client summary [<id>\|<if>\|orphan] [...]` | Show aggregated control-plane counters and match reasons |
+| `clear pppoe client history <id>\|<if>\|orphan\|all` | Clear per-client, orphan, or all control-plane event history |
+| `show pppoe client mtu` / `dns` / `session-time` / `backoff` | Focused views for negotiated MTU, peer DNS, uptime totals, and backoff timers |
+| `clear pppoe client backoff {<id>\|<if>\|all} [immediate]` | Reset auth-failure backoff state (`immediate` triggers PADI right away) |
+| `set pppoeclient backoff-jitter <0..0.5>` | Configure global retry jitter fraction (note the single-word `pppoeclient` token) |
+
+**Binary API (`pppoeclient.api` `1.0.0`, installed at `/usr/share/vpp/api/plugins/pppoeclient.api.json`)**:
+Exposes `pppoeclient_add_del`, `pppoeclient_set_options`, `pppoeclient_session_action` (`RESTART` / `STOP` / `OPEN`), `pppoeclient_dump` / `pppoeclient_details`, and `pppoeclient_control_history_dump` / `pppoeclient_control_history_clear` for GoVPP, Python `vpp_papi`, and C VAPI clients.
+
+---
+
+## 🧱 Build from Source
+
+The `master` branch mirrors `src/plugins/pppoeclient/` and drops cleanly into any FD.io VPP checkout:
 
 ```bash
 # Assuming an FD.io VPP checkout at ~/src/vpp
 git clone -b master https://github.com/Hi-Jiajun/vpp-pppoeclient.git
-rsync -a vpp-pppoeclient/ ~/src/vpp/src/plugins/pppoeclient/
+rsync -a --exclude='.git' vpp-pppoeclient/ ~/src/vpp/src/plugins/pppoeclient/
 
 cd ~/src/vpp
 make install-dep
-make build-release VPP_EXTRA_CMAKE_ARGS='-DVPP_PLUGINS="ppp,dhcp,pppoeclient"'
+
+# Option A: Fast minimal CMake build (~2 minutes, skips external DPDK/RDMA drivers)
+cmake -G Ninja -S src -B build-plugin -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_SKIP_RPATH=ON \
+  -DVPP_PLUGINS="ppp;dhcp;pppoeclient" \
+  -DVPP_DRIVERS=none -DVPP_CRYPTO_ENGINES=none -DVPP_TOOLS=none -DVPP_TESTS=none
+cmake --build build-plugin
+
+# Option B: Package into .deb / .rpm via fpm
+# See ./scripts/build-binary-packages.sh --help
 ```
 
-The resulting `build-root/.../vpp_plugins/pppoeclient_plugin.so` is ready to be loaded by VPP.
+> The `master` branch mirrors the plugin sources only; the license files ([`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE), [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)) live on `main` — keep them alongside any source or binary redistribution.
 
-Or reuse the `fpm`-based workflow in [`scripts/build-binary-packages.sh`](./scripts/build-binary-packages.sh) to produce deb/rpm directly.
+---
 
-> The `master` branch mirrors the plugin sources only; the license files
-> ([`LICENSE`](./LICENSE), [`NOTICE`](./NOTICE),
-> [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)) live on `main` — keep
-> them alongside any source or binary redistribution.
+## 🗂️ Repository Layout & Upstream Gerrit Status
 
-## 🗂️ Repository layout
+This repository uses a **two-branch layout** separating release tooling from pure plugin commit history:
 
-This repo uses a **two-branch layout** to separate packaging from code history:
+```text
+main branch (packaging, CI & docs)       master branch (plugin subtree mirroring src/plugins/pppoeclient)
+├── .github/workflows/                   ├── CMakeLists.txt / FEATURE.yaml / PROVENANCE.md
+│   ├── ci.yml                           ├── pppoeclient.api / pppoeclient_api.c
+│   ├── mirror-from-upstream.yml         ├── pppoeclient.h / pppoeclient.c / node.c
+│   └── auto-release.yml                 └── pppox/
+├── scripts/                                 ├── pppox.h / pppox.c / node.c / cli.c
+│   ├── build-binary-packages.sh             └── pppd/ (LCP, PAP, CHAP-MD5, IPCP, IPv6CP, FSM)
+│   ├── verify-prebuilt-package.sh
+│   └── get-latest-fdio-stable-tag.sh
+├── docs/PERFORMANCE{,_EN}.md
+└── LICENSE / NOTICE / THIRD_PARTY_LICENSES.md
+```
 
-| Branch | Content | Role |
+### FD.io Gerrit Upstreaming Progress
+
+| Gerrit CL | Subject | Status |
 |---|---|---|
-| `main` (you are here) | README, LICENSE, packaging scripts, GitHub Actions workflows | Showcase + release toolchain |
-| [`master`](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master) | **The plugin source tree itself** (root contains `CMakeLists.txt`, `pppoeclient.c`, ...) | Complete development history, aligned with the upstream vpp fork |
+| [`#45673`](https://gerrit.fd.io/r/c/vpp/+/45673) | `vppinfra: zero-initialize crypto contexts with const members` | **MERGED** (`da090867b2`) |
+| [`#45674`](https://gerrit.fd.io/r/c/vpp/+/45674) | `dhcp: export DHCPv6 runtime state for PPPoE observability` | **MERGED** (`0a143dac63`) |
+| [`#45677`](https://gerrit.fd.io/r/c/vpp/+/45677) | `linux-cp: tolerate missing neighbor on delete` | **MERGED** (`710b0bea14`) |
+| [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) | `interface: skip tx node rename for no-output device classes` | **MERGED** (`068fd58dc6`) |
+| [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) | `dhcp: export DHCPv6 runtime state getters` | **OPEN** (`Verified+1`, awaiting review) |
+| [`#45678`](https://gerrit.fd.io/r/c/vpp/+/45678) | `pppoeclient: add PPPoE client plugin` | **OPEN** (`Verified+1`, main plugin CL) |
+| [`#45675`](https://gerrit.fd.io/r/c/vpp/+/45675) / [`#47281`](https://gerrit.fd.io/r/c/vpp/+/47281) | DPDK MFIB debug log level / DHCPv6-PD crash fix without link-local | **OPEN** (independent companion fixes) |
 
-**Want to read the actual code? Switch to the [`master` branch](https://github.com/Hi-Jiajun/vpp-pppoeclient/tree/master).** Every commit there is a real-world commit from developing pppoeclient on the upstream `Hi-Jiajun/vpp@feat/pr-pppoeclient` branch.
-
-## 🔄 Upstream relationship
-
-The plugin is developed on [Hi-Jiajun/vpp@feat/pr-pppoeclient](https://github.com/Hi-Jiajun/vpp/tree/feat/pr-pppoeclient/src/plugins/pppoeclient). That branch is also the working branch for upstreaming review on FD.io Gerrit.
-
-The `master` branch here is maintained automatically by [`mirror-from-upstream.yml`](./.github/workflows/mirror-from-upstream.yml), which runs daily and:
-
-1. Clones upstream `Hi-Jiajun/vpp@feat/pr-pppoeclient`
-2. Runs `git subtree split --prefix=src/plugins/pppoeclient` to extract the plugin subtree with its history preserved
-3. Force-pushes the result to `master` when new upstream commits exist, and then triggers [`auto-release.yml`](./.github/workflows/auto-release.yml) to build fresh prebuilt packages
-
-**Net effect**: the `master` commit history equals the real sequence of commits made while developing the plugin on the vpp fork — author, date and commit message all preserved.
+[`mirror-from-upstream.yml`](./.github/workflows/mirror-from-upstream.yml) runs daily to split `src/plugins/pppoeclient` onto `master` and triggers [`auto-release.yml`](./.github/workflows/auto-release.yml) whenever new plugin commits land.
 
 ## 💖 Sponsor <sub>赞助</sub>
 
@@ -186,15 +257,9 @@ The `master` branch here is maintained automatically by [`mirror-from-upstream.y
 
 ## 📜 License
 
-The source code is licensed under [Apache-2.0](./LICENSE) — the license text is
-kept verbatim, and the project attribution plus the mixed-license note live in
-[`NOTICE`](./NOTICE).
+Repository-owned code is licensed under [Apache-2.0](./LICENSE) — project attributions and the mixed-license overview live in [`NOTICE`](./NOTICE).
 
-The pppd-derived files under the PPPoX core retain their original BSD / mixed
-licensing (`BSD-Attribution-HPND-disclaimer`, `Mackerras-3-Clause`,
-`Mackerras-3-Clause-acknowledgment`).  The full notices are collected in
-[`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) and match the file headers
-under `pppox/pppd/` on the `master` branch word for word.
+The `pppd`-derived files under `pppox/pppd/` retain their permissive upstream licenses (`BSD-Attribution-HPND-disclaimer`, `HPND-INRIA-IMAG`, `Mackerras-3-Clause`, `Mackerras-3-Clause-acknowledgment`). Representative upstream copyright notices and disclaimers are collected in [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md).
 
 ---
 

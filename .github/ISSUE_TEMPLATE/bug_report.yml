@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug in pppoeclient_plugin.so or the prebuilt packages
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please strip any PPP usernames, passwords, or public subscriber IP addresses before submitting logs.
+  - type: input
+    id: distro
+    attributes:
+      label: Distribution & Kernel
+      placeholder: "Ubuntu 24.04 amd64, Linux 6.8.0"
+    validations:
+      required: true
+  - type: input
+    id: vpp_version
+    attributes:
+      label: Host VPP & Package Version
+      description: Output of `vppctl show version verbose` and installed `vpp-pppoeclient-plugins` version (or git commit)
+      placeholder: "v27.02-rc0~687-gb1fa142b0 / fdio-vpp-feat-pr-pppoeclient-26c69c6"
+    validations:
+      required: true
+  - type: input
+    id: nic_driver
+    attributes:
+      label: Underlying VPP Interface Driver & Sub-interface Type
+      placeholder: "RDMA mlx5 / DPDK vfio-pci / AF_XDP + single Dot1Q VLAN 100"
+    validations:
+      required: false
+  - type: textarea
+    id: steps
+    attributes:
+      label: Configuration & Reproduction Steps
+      description: Minimal `startup.conf` and `vppctl` commands to reproduce
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic Output
+      description: Output of `vppctl show pppoe client detail`, `vppctl show pppoe client debug`, and `vppctl show pppoe client history`
+      render: text
+    validations:
+      required: false
