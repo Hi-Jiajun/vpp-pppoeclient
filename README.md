@@ -28,9 +28,9 @@
   - PADI 发现重试指数退避（`1s -> 2s -> 4s -> 8s -> 16s -> 30s`，上限 `30s`）；
   - PADR 请求重试指数退避（`1s -> 2s -> 4s -> 8s`，上限 `8s`，超 7 次自动回退重新发现）；
   - PAP/CHAP 鉴权失败独立指数退避（`30s -> 60s -> 120s -> 240s -> 300s`）；
-  - 非鉴权断线（对端 PADT / LCP Echo 超时 / 手动 `restart`）走可配置重拨冷却 `cooldown`（**默认 `30s`**，范围 `1..300s`），并支持全局抖动 `set pppoeclient backoff-jitter <0..0.5>` 消除重连风暴
+  - 非鉴权断线（对端 PADT / LCP Echo 超时 / 手动 `restart`）走可配置重拨冷却 `cooldown`（**默认 `30s`**，范围 `1..300s`），并支持全局抖动 `set pppoe client backoff-jitter <0..0.5>` 消除重连风暴
 - **全维度可观测性**：内置每客户端与全局孤儿控制帧环形历史（`show pppoe client history / summary / debug`），支持按报文类型、采纳结果与无 `Host-Uniq` 回退匹配原因精准过滤
-- **完整回归测试与线速性能**：[5247 行 Python 回归测试（97 个测试方法）](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py)；单核转发 **27.78 Mpps**（PPPoE 路径仅 **36.4 cycles/包**），10G 网卡 4 流 TCP 实测 **9.23 Gbps**（详见 [性能基准测试](./docs/PERFORMANCE.md)）
+- **完整回归测试与线速性能**：[6266 行 Python 回归测试（104 个测试方法）](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py)；单核转发 **27.78 Mpps**（PPPoE 路径仅 **36.4 cycles/包**），10G 网卡 4 流 TCP 实测 **9.23 Gbps**（详见 [性能基准测试](./docs/PERFORMANCE.md)）
 
 ## 🏗️ 架构概览
 
@@ -182,7 +182,7 @@ vppctl lcp create wan0 host-if ppp0 tun
 | `clear pppoe client history <id>\|<if>\|orphan\|all` | 清空指定客户端、孤儿帧或全部控制历史记录 |
 | `show pppoe client mtu` / `dns` / `session-time` / `backoff` | 专项巡检协商 MTU、对端 DNS、在线时长累计与退避冷却倒计时 |
 | `clear pppoe client backoff {<id>\|<if>\|all} [immediate]` | 重置连续鉴权失败退避计数（加 `immediate` 立即重发 PADI） |
-| `set pppoeclient backoff-jitter <0..0.5>` | 设置全局退避随机抖动比例（注意此命令关键字为连写 `pppoeclient`） |
+| `set pppoe client backoff-jitter <0..0.5>` | 设置全局退避随机抖动比例（兼容旧拼写 `set pppoeclient backoff-jitter`） |
 
 **Binary API（`pppoeclient.api` `1.0.0`，安装于 `/usr/share/vpp/api/plugins/pppoeclient.api.json`）**：
 提供 `pppoeclient_add_del`、`pppoeclient_set_options`、`pppoeclient_session_action`（`RESTART` / `STOP` / `OPEN`）、`pppoeclient_dump` / `pppoeclient_details`、`pppoeclient_control_history_dump` / `pppoeclient_control_history_clear` 共 5 组 RPC，可直接通过 GoVPP、Python `vpp_papi` 或 C VAPI 驱动。

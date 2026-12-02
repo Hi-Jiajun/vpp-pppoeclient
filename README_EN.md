@@ -28,9 +28,9 @@ A high-performance userspace PPPoE client plugin for the [FD.io VPP](https://fd.
   - PADI discovery exponential backoff (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`, cap `30s`);
   - PADR request exponential backoff (`1s -> 2s -> 4s -> 8s`, cap `8s`, falling back to discovery after 7 retries);
   - Dedicated PAP/CHAP auth-failure exponential backoff (`30s -> 60s -> 120s -> 240s -> 300s`);
-  - Configurable `cooldown` (**default `30s`**, range `1..300s`) for non-auth disconnects (peer PADT, LCP Echo timeout, operator `restart`), plus global `set pppoeclient backoff-jitter <0..0.5>` to prevent reconnection storms
+  - Configurable `cooldown` (**default `30s`**, range `1..300s`) for non-auth disconnects (peer PADT, LCP Echo timeout, operator `restart`), plus global `set pppoe client backoff-jitter <0..0.5>` to prevent reconnection storms
 - **Rich observability**: per-client and orphan control-frame ring buffers (`show pppoe client history / summary / debug`) filterable by code, disposition, parse error, and Host-Uniq-less fallback match reason
-- **Comprehensive tests & line-rate performance**: [5247-line Python regression suite (97 test methods)](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py); **27.78 Mpps** single-core forwarding (**36.4 cycles/packet** for the PPPoE path) and **9.23 Gbps** 4-stream TCP over 10G — see [Performance Benchmarks](./docs/PERFORMANCE_EN.md)
+- **Comprehensive tests & line-rate performance**: [6266-line Python regression suite (104 test methods)](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py); **27.78 Mpps** single-core forwarding (**36.4 cycles/packet** for the PPPoE path) and **9.23 Gbps** 4-stream TCP over 10G — see [Performance Benchmarks](./docs/PERFORMANCE_EN.md)
 
 ## 🏗️ Architecture
 
@@ -182,7 +182,7 @@ Across all commands below, `<id>|<if>` accepts a client pool index (`0`), a PPPo
 | `clear pppoe client history <id>\|<if>\|orphan\|all` | Clear per-client, orphan, or all control-plane event history |
 | `show pppoe client mtu` / `dns` / `session-time` / `backoff` | Focused views for negotiated MTU, peer DNS, uptime totals, and backoff timers |
 | `clear pppoe client backoff {<id>\|<if>\|all} [immediate]` | Reset auth-failure backoff state (`immediate` triggers PADI right away) |
-| `set pppoeclient backoff-jitter <0..0.5>` | Configure global retry jitter fraction (note the single-word `pppoeclient` token) |
+| `set pppoe client backoff-jitter <0..0.5>` | Configure global retry jitter fraction (legacy `set pppoeclient backoff-jitter` alias also accepted) |
 
 **Binary API (`pppoeclient.api` `1.0.0`, installed at `/usr/share/vpp/api/plugins/pppoeclient.api.json`)**:
 Exposes `pppoeclient_add_del`, `pppoeclient_set_options`, `pppoeclient_session_action` (`RESTART` / `STOP` / `OPEN`), `pppoeclient_dump` / `pppoeclient_details`, and `pppoeclient_control_history_dump` / `pppoeclient_control_history_clear` for GoVPP, Python `vpp_papi`, and C VAPI clients.
