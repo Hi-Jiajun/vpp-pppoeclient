@@ -136,22 +136,24 @@ pppoeclient_copy_api_vec_string (u8 *dst, uword dst_size, const u8 *src)
 /* Copy a length-prefixed (not necessarily NUL-terminated) event string into
  * a fixed-size API reply field.  Unlike copy_api_string this never reads
  * past src_len bytes, so it is safe for event structs whose fixed arrays
- * are filled with an exact-length memcpy (no trailing NUL). */
-static void
+ * are filled with an exact-length memcpy (no trailing NUL).  Returns 1 if
+ * the string had to be truncated to preserve the trailing NUL byte. */
+static u8
 pppoeclient_copy_api_event_string (u8 *dst, uword dst_size, const u8 *src, uword src_len)
 {
   uword n;
 
   if (dst == 0 || dst_size == 0)
-    return;
+    return src_len > 0;
 
   dst[0] = 0;
   if (src == 0 || src_len == 0)
-    return;
+    return 0;
 
   n = clib_min (src_len, dst_size - 1);
   clib_memcpy (dst, src, n);
   dst[n] = 0;
+  return src_len > n;
 }
 
 static u8 *
@@ -573,8 +575,8 @@ send_pppoeclient_control_history_details (pppoeclient_control_event_t *event,
   rmp->disposition = event->disposition;
   rmp->match_reason = event->match_reason;
   rmp->match_score = event->match_score;
-  rmp->candidate_count = event->candidate_count;
-  rmp->top_match_count = event->top_match_count;
+  rmp->candidate_count = (u8) clib_min (event->candidate_count, (u32) 0xffU);
+  rmp->top_match_count = (u8) clib_min (event->top_match_count, (u32) 0xffU);
   rmp->top_match_reason = event->top_match_reason;
   rmp->top_match_score = event->top_match_score;
   rmp->host_uniq_present = event->host_uniq_present;
@@ -591,12 +593,14 @@ send_pppoeclient_control_history_details (pppoeclient_control_event_t *event,
 
   clib_memcpy (&peer_mac, event->peer_mac, sizeof (peer_mac));
   mac_address_encode (&peer_mac, rmp->peer_mac);
-  pppoeclient_copy_api_event_string (rmp->service_name, sizeof (rmp->service_name),
-				     event->service_name, event->service_name_len);
-  rmp->service_name_truncated = event->service_name_truncated;
-  pppoeclient_copy_api_event_string (rmp->ac_name, sizeof (rmp->ac_name), event->ac_name,
-				     event->ac_name_len);
-  rmp->ac_name_truncated = event->ac_name_truncated;
+  {
+    u8 service_trunc = pppoeclient_copy_api_event_string (
+      rmp->service_name, sizeof (rmp->service_name), event->service_name, event->service_name_len);
+    u8 ac_trunc = pppoeclient_copy_api_event_string (rmp->ac_name, sizeof (rmp->ac_name),
+						     event->ac_name, event->ac_name_len);
+    rmp->service_name_truncated = (event->service_name_truncated || service_trunc) ? 1 : 0;
+    rmp->ac_name_truncated = (event->ac_name_truncated || ac_trunc) ? 1 : 0;
+  }
   if (cookie_value_len > 0)
     clib_memcpy (rmp->cookie_value, event->cookie_value, cookie_value_len);
   if (raw_len > 0)

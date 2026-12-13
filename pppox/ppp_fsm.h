@@ -44,7 +44,6 @@ typedef enum
   PPP_FSM_N_EVENTS = 16,
 } ppp_fsm_event_t;
 
-struct ppp_ctx_s;
 typedef struct ppp_fsm_s ppp_fsm_t;
 
 typedef struct
@@ -65,9 +64,10 @@ typedef struct
   int (*ext_code) (ppp_fsm_t *f, u8 code, u8 id, const u8 *data, u32 len);
 } ppp_fsm_ops_t;
 
+#define PPP_FSM_MAX_REQ_CI_LEN 64
+
 struct ppp_fsm_s
 {
-  struct ppp_ctx_s *ctx;
   const ppp_fsm_ops_t *ops;
   u32 vif_index;
   u32 sw_if_index;
@@ -77,6 +77,7 @@ struct ppp_fsm_s
   u8 id;
   u8 reqid;
   u8 seen_ack;
+  u8 req_pending;
   u8 passive;
   u8 silent;
   u8 restart_pending;
@@ -90,6 +91,9 @@ struct ppp_fsm_s
   u32 timer_handle;
   u8 term_reason[64];
   u8 term_reason_len;
+  u8 last_req_ci[PPP_FSM_MAX_REQ_CI_LEN];
+  u16 last_req_ci_len;
+  u8 last_req_ci_valid;
 };
 
 void ppp_fsm_init (ppp_fsm_t *f);
@@ -100,6 +104,7 @@ void ppp_fsm_close (ppp_fsm_t *f, const char *reason);
 void ppp_fsm_timeout (ppp_fsm_t *f);
 void ppp_fsm_input (ppp_fsm_t *f, const u8 *pkt, u32 len);
 void ppp_fsm_protrej (ppp_fsm_t *f);
-void ppp_fsm_send (ppp_fsm_t *f, u8 code, u8 id, const u8 *data, u32 len);
+u32 ppp_fsm_max_ctrl_len (ppp_fsm_t *f);
+int ppp_fsm_send (ppp_fsm_t *f, u8 code, u8 id, const u8 *data, u32 len);
 
 #endif /* included_pppox_ppp_fsm_h */

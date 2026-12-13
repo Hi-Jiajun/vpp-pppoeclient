@@ -19,6 +19,13 @@
 #define PPP_CHAP_FLAG_DONE    (1 << 2)
 #define PPP_CHAP_FLAG_FAILED  (1 << 3)
 
+#define PPP_CHAP_STATE_IDLE		  0
+#define PPP_CHAP_STATE_WAIT_CHALLENGE	  1
+#define PPP_CHAP_STATE_WAIT_RESULT	  2
+#define PPP_CHAP_STATE_OPEN		  3
+#define PPP_CHAP_STATE_REAUTH_WAIT_RESULT 4
+#define PPP_CHAP_STATE_FAILED		  5
+
 void ppp_auth_init (ppp_ctx_t *ctx);
 void ppp_auth_set_credentials (ppp_ctx_t *ctx, const u8 *user, u32 user_len, const u8 *pass,
 			       u32 pass_len);

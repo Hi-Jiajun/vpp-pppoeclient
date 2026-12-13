@@ -61,7 +61,10 @@ typedef struct
 
   /* Back-pointer to the owning PPPoE client for the current PPPoX session. */
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
+  u64 ipv4_install_gen;
+  u64 ipv6_install_gen;
+  u32 ipv6_peer_ll_fib_index;
   /* record pppoe session status */
   u8 pppoe_session_allocated;
   /* explicit delete in progress: do teardown without reconnect */
@@ -69,25 +72,37 @@ typedef struct
 
   /* Actual data-plane installation state on VPP interface / FIB. */
   u8 ipv4_installed;
+  u8 ipv4_addr_installed;
+  u8 ipv4_peer_route_installed;
   u8 ipv4_default_route_installed;
+  u8 ipv4_dns_installed;
   u8 ipv6_installed;
+  u8 ipv6_ll_installed;
+  u8 ipv6_link_enabled_by_plugin;
+  u8 ipv6_peer_route_installed;
+  u8 has_prev_ipv6_ll;
   u8 default_route6_installed;
 
-  /* record allocated address. */
+  /* Installed IPv4 addresses and default gateway. */
   u32 our_addr;
   u32 his_addr;
-  /* IPv6 addresses */
+  u32 ipv4_default_gw;
+  /* Installed IPv6 link-local addresses and default gateway. */
   ip6_address_t our_ipv6;
   ip6_address_t his_ipv6;
+  ip6_address_t prev_ipv6_ll;
+  ip6_address_t ipv6_default_gw;
 
   /* IPCP options derived from the PPPoE client CLI. */
   u8 add_default_route4; /* add IPv4 default route via peer */
   u8 add_default_route6; /* add IPv6 default route via peer */
   u8 use_peer_dns;
 
-  /* LCP MRU and L3 MTU cap derived from the PPPoE client CLI/API.
-   * 0 means use peer/LCP defaults (1500 / negotiated MRU). */
+  /* LCP MRU, session PPPoE payload cap (RFC 2516/4638), and L3 MTU cap.
+   * max_payload defaults to PPP_PPPOE_DEF_MRU (1492) unless confirmed higher
+   * via RFC 4638 PPP-Max-Payload negotiation. */
   u16 configured_mru;
+  u16 max_payload;
   u32 configured_mtu;
   u32 negotiated_l3_mtu;
 
@@ -142,11 +157,25 @@ typedef struct
   vlib_main_t *vlib_main;
   vnet_main_t *vnet_main;
   vlib_log_class_t log_class;
+  u64 next_session_seq;
+  u64 next_install_gen;
   u32 rng_seed;
   u8 is_shutting_down;
 } pppox_main_t;
 
 extern pppox_main_t pppox_main;
+
+static_always_inline ppp_ctx_t *
+ppp_fsm_get_ctx (const ppp_fsm_t *f)
+{
+  pppox_main_t *pom = &pppox_main;
+
+  if (f == 0 || f->vif_index == ~0U || f->vif_index >= vec_len (pom->virtual_interfaces) ||
+      pool_is_free_index (pom->virtual_interfaces, f->vif_index))
+    return 0;
+
+  return &pool_elt_at_index (pom->virtual_interfaces, f->vif_index)->ppp;
+}
 
 extern vlib_node_registration_t pppox_input_node;
 
@@ -183,6 +212,7 @@ int pppox_set_use_peer_dns (u32, u8);
 u8 pppox_get_ppp_debug_runtime (u32, pppox_ppp_debug_runtime_t *);
 int pppox_set_configured_mru (u32 sw_if_index, u16 mru);
 int pppox_set_configured_mtu (u32 sw_if_index, u32 mtu);
+int pppox_set_max_payload (u32 sw_if_index, u16 max_payload);
 
 /* Direct intra-plugin callbacks implemented in pppoeclient.c. */
 void pppoeclient_set_auth (u32 client_index, u8 *username, u8 *password);
@@ -191,10 +221,11 @@ void pppoeclient_restart_session (u32 client_index);
 void pppoeclient_restart_session_with_reason (u32 client_index, u8 disconnect_reason);
 void pppoeclient_note_disconnect_reason (u32 client_index, u8 disconnect_reason);
 void pppoeclient_clear_auth_failures (u32 client_index);
-void pppoeclient_output_ctrl_pkt (u32 pppox_sw_if_index, u8 *ppp_data, int ppp_len);
+int pppoeclient_output_ctrl_pkt (u32 pppox_sw_if_index, u8 *ppp_data, int ppp_len);
 void pppoeclient_set_peer_dns (u32 pppox_sw_if_index, u32 dns1, u32 dns2);
 void pppoeclient_set_ipv6_state (u32 pppox_sw_if_index, const ip6_address_t *ip6_addr,
 				 const ip6_address_t *ip6_peer_addr, u8 prefix_len);
+void pppoeclient_set_effective_tx_mtu (u32 pppox_sw_if_index, u32 l3_mtu);
 u8 pppoeclient_get_access_mac (u32 client_index, u8 mac_out[6]);
 void pppoeclient_tw_start (u32 *handle_ptr, u8 kind, u32 obj_index, f64 delay_sec);
 void pppoeclient_tw_stop (u32 *handle_ptr);

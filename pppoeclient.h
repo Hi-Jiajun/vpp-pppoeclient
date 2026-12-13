@@ -148,6 +148,8 @@ typedef struct
   u32 sw_if_index;
   f64 event_time;
   u32 host_uniq;
+  u32 candidate_count;
+  u32 top_match_count;
   u16 session_id;
   u16 cookie_len;
   u16 error_tag_type;
@@ -157,8 +159,6 @@ typedef struct
   u8 parse_error;
   u8 match_reason;
   u8 match_score;
-  u8 candidate_count;
-  u8 top_match_count;
   u8 top_match_reason;
   u8 top_match_score;
   u8 host_uniq_present;
@@ -314,6 +314,9 @@ typedef struct
 
   u32 mtu;
   u32 mru;
+  u16 negotiated_max_payload;
+  u16 session_max_payload;
+  u16 effective_tx_mtu;
   u32 timeout;
   u32 rediscovery_cooldown;
   f64 discovery_start_time;
@@ -340,7 +343,6 @@ typedef struct
   u8 use_peer_route4; /* add-default-route4: add IPv4 default route */
   u8 use_peer_route6; /* add-default-route6: add IPv6 default route */
   u8 use_peer_ipv6;
-  u8 ip6_link_enabled;
   /* Operator issued "stop"; blocks discovery processing and automatic
    * PPP-death redials until an explicit open/restart clears it. */
   u8 admin_stopped;
@@ -492,8 +494,9 @@ typedef struct
   /* Mapping from pppox sw_if_index to client index */
   u32 *client_index_by_pppox_sw_if_index;
 
-  /* Access-interface refcounts for pppoeclient-dispatch */
+  /* Access-interface refcounts and actual enable state for pppoeclient-dispatch */
   u32 *dispatch_refcount_by_sw_if_index;
+  u8 *dispatch_feature_enabled_by_sw_if_index;
 
   /* Per-super-interface (physical port) vector of client indices, plus an
    * O(1) bihash for exact (sup_sw_if_index, VLAN tag stack) matches and a
@@ -599,7 +602,7 @@ typedef struct
 
 int vnet_pppoeclient_add_del (vnet_pppoeclient_add_del_args_t *, u32 *);
 
-int consume_pppoe_discovery_pkt (u32, vlib_buffer_t *, pppoe_header_t *);
+int consume_pppoe_discovery_pkt (u32, vlib_buffer_t *, pppoe_header_t *, u32);
 void pppoeclient_save_session_to_file (pppoeclient_t *c);
 
 void pppoeclient_open_session (u32 client_index);
@@ -641,11 +644,12 @@ pppoeclient_lookup_1 (clib_bihash_8_8_t *client_table, u32 sw_if_index, u32 host
   result0->raw = kv.value;
 }
 
-static_always_inline void
+static_always_inline int
 pppoeclient_update_1 (clib_bihash_8_8_t *client_table, u32 sw_if_index, u32 host_uniq,
 		      pppoeclient_result_t *result0)
 {
   pppoeclient_key_t key0;
+  int rv;
   /* set up key */
   key0.raw = pppoeclient_make_key (sw_if_index, host_uniq);
 
@@ -654,8 +658,10 @@ pppoeclient_update_1 (clib_bihash_8_8_t *client_table, u32 sw_if_index, u32 host
 
   kv.key = key0.raw;
   kv.value = result0->raw;
-  if (PREDICT_FALSE (clib_bihash_add_del_8_8 (client_table, &kv, 1 /* is_add */) != 0))
+  rv = clib_bihash_add_del_8_8 (client_table, &kv, 1 /* is_add */);
+  if (PREDICT_FALSE (rv != 0))
     clib_warning ("pppoeclient: client_table insert failed (table full?)");
+  return rv;
 }
 
 static_always_inline void
@@ -704,11 +710,12 @@ pppoeclient_lookup_session_1 (clib_bihash_16_8_t *session_table, u32 sw_if_index
   result0->raw = kv.value;
 }
 
-static_always_inline void
+static_always_inline int
 pppoeclient_update_session_1 (clib_bihash_16_8_t *session_table, u32 sw_if_index, const u8 *ac_mac,
 			      u16 session_id, pppoeclient_result_t *result0)
 {
   pppoeclient_session_key_t key0;
+  int rv;
   /* set up key */
   pppoeclient_make_session_key (&key0, sw_if_index, ac_mac, session_id);
 
@@ -718,8 +725,10 @@ pppoeclient_update_session_1 (clib_bihash_16_8_t *session_table, u32 sw_if_index
   kv.key[0] = key0.raw[0];
   kv.key[1] = key0.raw[1];
   kv.value = result0->raw;
-  if (PREDICT_FALSE (clib_bihash_add_del_16_8 (session_table, &kv, 1 /* is_add */) != 0))
+  rv = clib_bihash_add_del_16_8 (session_table, &kv, 1 /* is_add */);
+  if (PREDICT_FALSE (rv != 0))
     clib_warning ("pppoeclient: session_table insert failed (table full?)");
+  return rv;
 }
 
 static_always_inline void

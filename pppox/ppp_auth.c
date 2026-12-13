@@ -12,6 +12,7 @@
 
 #define PPP_PAP_RETRY_SEC	 3.0
 #define PPP_PAP_DEF_MAX_TX	 10
+#define PPP_CHAP_TIMEOUT_SEC	 15.0
 #define PPP_DISCONNECT_AUTH_FAIL 5
 
 static void
@@ -25,6 +26,13 @@ ppp_auth_arm_pap (ppp_ctx_t *ctx)
 {
   pppoeclient_tw_start (&ctx->auth.auth_timer_handle, PPPOE_TW_KIND_AUTH, ctx->vif_index,
 			PPP_PAP_RETRY_SEC);
+}
+
+static void
+ppp_auth_arm_chap (ppp_ctx_t *ctx)
+{
+  pppoeclient_tw_start (&ctx->auth.auth_timer_handle, PPPOE_TW_KIND_AUTH, ctx->vif_index,
+			PPP_CHAP_TIMEOUT_SEC);
 }
 
 static void
@@ -75,13 +83,13 @@ ppp_auth_send_pap_req (ppp_ctx_t *ctx)
       pos += plen;
     }
 
-  pppoeclient_output_ctrl_pkt (ctx->sw_if_index, buf, (int) pos);
+  (void) pppoeclient_output_ctrl_pkt (ctx->sw_if_index, buf, (int) pos);
   pppoeclient_mem_zero_explicit (buf, pos);
   ppp_auth_arm_pap (ctx);
 }
 
 static void
-ppp_auth_handle_pap (ppp_ctx_t *ctx, u8 code, const u8 *data, u32 data_len)
+ppp_auth_handle_pap (ppp_ctx_t *ctx, u8 code, u8 id, const u8 *data, u32 data_len)
 {
   (void) data;
   (void) data_len;
@@ -89,10 +97,11 @@ ppp_auth_handle_pap (ppp_ctx_t *ctx, u8 code, const u8 *data, u32 data_len)
   if (ctx->phase != PPP_PHASE_AUTHENTICATE || ctx->auth.negotiated_method != PPP_PROTO_PAP)
     return;
 
+  if (ctx->auth.pap_state != PPP_PAP_STATE_AUTHREQ || id != ctx->auth.pap_id)
+    return;
+
   if (code == PPP_PAP_AUTH_ACK)
     {
-      if (ctx->auth.pap_state != PPP_PAP_STATE_AUTHREQ)
-	return;
       ppp_auth_disarm (ctx);
       ctx->auth.pap_state = PPP_PAP_STATE_OPEN;
       ppp_lcp_set_phase (ctx, PPP_PHASE_NETWORK);
@@ -101,8 +110,6 @@ ppp_auth_handle_pap (ppp_ctx_t *ctx, u8 code, const u8 *data, u32 data_len)
     }
   else if (code == PPP_PAP_AUTH_NAK)
     {
-      if (ctx->auth.pap_state != PPP_PAP_STATE_AUTHREQ)
-	return;
       ctx->auth.pap_state = PPP_PAP_STATE_BADAUTH;
       ppp_auth_fail (ctx, "PAP authentication failed");
     }
@@ -111,7 +118,8 @@ ppp_auth_handle_pap (ppp_ctx_t *ctx, u8 code, const u8 *data, u32 data_len)
 static void
 ppp_auth_handle_chap (ppp_ctx_t *ctx, u8 code, u8 id, const u8 *data, u32 data_len)
 {
-  if (ctx->phase < PPP_PHASE_AUTHENTICATE || !ctx->lcp.allow_chap_md5)
+  if (ctx->phase < PPP_PHASE_AUTHENTICATE || !ctx->lcp.allow_chap_md5 ||
+      ctx->auth.negotiated_method != PPP_PROTO_CHAP)
     return;
 
   if (code == PPP_CHAP_CHALLENGE)
@@ -123,6 +131,9 @@ ppp_auth_handle_chap (ppp_ctx_t *ctx, u8 code, u8 id, const u8 *data, u32 data_l
       u8 clen;
       u32 pkt_len;
 
+      if (ctx->auth.chap_state == PPP_CHAP_STATE_IDLE ||
+	  ctx->auth.chap_state == PPP_CHAP_STATE_FAILED)
+	return;
       if (data_len < 1)
 	return;
       clen = data[0];
@@ -144,15 +155,26 @@ ppp_auth_handle_chap (ppp_ctx_t *ctx, u8 code, u8 id, const u8 *data, u32 data_l
       if (ulen > 0 && ctx->auth.username != 0)
 	clib_memcpy (resp + 7 + PPP_MD5_DIGEST_LEN, ctx->auth.username, ulen);
 
-      pppoeclient_output_ctrl_pkt (ctx->sw_if_index, resp, (int) (2U + pkt_len));
+      (void) pppoeclient_output_ctrl_pkt (ctx->sw_if_index, resp, (int) (2U + pkt_len));
 
       pppoeclient_mem_zero_explicit (digest, sizeof (digest));
       pppoeclient_mem_zero_explicit (resp, 2U + pkt_len);
+
+      ctx->auth.chap_id = id;
+      ctx->auth.chap_state = (ctx->phase == PPP_PHASE_AUTHENTICATE) ?
+			       PPP_CHAP_STATE_WAIT_RESULT :
+			       PPP_CHAP_STATE_REAUTH_WAIT_RESULT;
+      ppp_auth_arm_chap (ctx);
     }
   else if (code == PPP_CHAP_SUCCESS)
     {
+      if ((ctx->auth.chap_state != PPP_CHAP_STATE_WAIT_RESULT &&
+	   ctx->auth.chap_state != PPP_CHAP_STATE_REAUTH_WAIT_RESULT) ||
+	  id != ctx->auth.chap_id)
+	return;
       ppp_auth_disarm (ctx);
       ctx->auth.chap_flags |= PPP_CHAP_FLAG_DONE;
+      ctx->auth.chap_state = PPP_CHAP_STATE_OPEN;
       if (ctx->phase == PPP_PHASE_AUTHENTICATE)
 	{
 	  ppp_lcp_set_phase (ctx, PPP_PHASE_NETWORK);
@@ -162,7 +184,12 @@ ppp_auth_handle_chap (ppp_ctx_t *ctx, u8 code, u8 id, const u8 *data, u32 data_l
     }
   else if (code == PPP_CHAP_FAILURE)
     {
+      if ((ctx->auth.chap_state != PPP_CHAP_STATE_WAIT_RESULT &&
+	   ctx->auth.chap_state != PPP_CHAP_STATE_REAUTH_WAIT_RESULT) ||
+	  id != ctx->auth.chap_id)
+	return;
       ctx->auth.chap_flags |= PPP_CHAP_FLAG_FAILED;
+      ctx->auth.chap_state = PPP_CHAP_STATE_FAILED;
       ppp_auth_fail (ctx, "CHAP authentication failed");
     }
 }
@@ -178,6 +205,8 @@ ppp_auth_init (ppp_ctx_t *ctx)
   if (ctx->auth.pap_max_tx == 0)
     ctx->auth.pap_max_tx = PPP_PAP_DEF_MAX_TX;
   ctx->auth.chap_flags = 0;
+  ctx->auth.chap_state = PPP_CHAP_STATE_IDLE;
+  ctx->auth.chap_id = 0;
   ctx->auth.auth_timer_handle = ~0U;
   ctx->auth.auth_failed_reported = 0;
 }
@@ -230,6 +259,9 @@ ppp_auth_start (ppp_ctx_t *ctx)
   else if (ctx->lcp.auth_proto == PPP_PROTO_CHAP)
     {
       ctx->auth.chap_flags = PPP_CHAP_FLAG_LOWERUP | PPP_CHAP_FLAG_STARTED;
+      ctx->auth.chap_state = PPP_CHAP_STATE_WAIT_CHALLENGE;
+      ctx->auth.chap_id = 0;
+      ppp_auth_arm_chap (ctx);
     }
 }
 
@@ -240,22 +272,44 @@ ppp_auth_stop (ppp_ctx_t *ctx)
   ctx->auth.negotiated_method = 0;
   ctx->auth.pap_state = PPP_PAP_STATE_IDLE;
   ctx->auth.chap_flags = 0;
+  ctx->auth.chap_state = PPP_CHAP_STATE_IDLE;
+  ctx->auth.chap_id = 0;
 }
 
 void
 ppp_auth_timeout (ppp_ctx_t *ctx)
 {
-  if (ctx->phase != PPP_PHASE_AUTHENTICATE || ctx->auth.negotiated_method != PPP_PROTO_PAP ||
-      ctx->auth.pap_state != PPP_PAP_STATE_AUTHREQ)
-    return;
-
-  if (ctx->auth.pap_tx_count >= ctx->auth.pap_max_tx)
+  if (ctx->auth.negotiated_method == PPP_PROTO_PAP)
     {
-      ppp_auth_fail (ctx, "PAP authentication timeout");
+      if (ctx->phase != PPP_PHASE_AUTHENTICATE || ctx->auth.pap_state != PPP_PAP_STATE_AUTHREQ)
+	return;
+
+      if (ctx->auth.pap_tx_count >= ctx->auth.pap_max_tx)
+	{
+	  ctx->auth.pap_state = PPP_PAP_STATE_BADAUTH;
+	  ppp_auth_fail (ctx, "PAP authentication timeout");
+	  return;
+	}
+
+      ppp_auth_send_pap_req (ctx);
       return;
     }
 
-  ppp_auth_send_pap_req (ctx);
+  if (ctx->auth.negotiated_method == PPP_PROTO_CHAP)
+    {
+      u8 initial_pending = (ctx->phase == PPP_PHASE_AUTHENTICATE &&
+			    (ctx->auth.chap_state == PPP_CHAP_STATE_WAIT_CHALLENGE ||
+			     ctx->auth.chap_state == PPP_CHAP_STATE_WAIT_RESULT));
+      u8 reauth_pending = (ctx->phase == PPP_PHASE_NETWORK &&
+			   ctx->auth.chap_state == PPP_CHAP_STATE_REAUTH_WAIT_RESULT);
+
+      if (!initial_pending && !reauth_pending)
+	return;
+
+      ctx->auth.chap_flags |= PPP_CHAP_FLAG_FAILED;
+      ctx->auth.chap_state = PPP_CHAP_STATE_FAILED;
+      ppp_auth_fail (ctx, "CHAP authentication timeout");
+    }
 }
 
 void
@@ -279,7 +333,7 @@ ppp_auth_input (ppp_ctx_t *ctx, u16 protocol, const u8 *pkt, u32 len)
   data_len = (u32) decl_len - PPP_CTRL_HDR_LEN;
 
   if (protocol == PPP_PROTO_PAP)
-    ppp_auth_handle_pap (ctx, code, data, data_len);
+    ppp_auth_handle_pap (ctx, code, id, data, data_len);
   else if (protocol == PPP_PROTO_CHAP)
     ppp_auth_handle_chap (ctx, code, id, data, data_len);
 }

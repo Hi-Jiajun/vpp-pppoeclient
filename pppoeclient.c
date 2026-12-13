@@ -30,7 +30,6 @@
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <vnet/ip/ip_interface.h>
-#include <vnet/ip/ip6_link.h>
 #include <dhcp/dhcp6_ia_na_client_dp.h>
 #include <dhcp/dhcp6_pd_client_dp.h>
 #include <ppp/packet.h>
@@ -97,15 +96,30 @@ static int pppoeclient_get_linux_ifname (vnet_main_t *vnm, u32 sw_if_index, char
 static void pppoeclient_control_event_capture_raw_tags (pppoeclient_control_event_t *event,
 							pppoe_header_t *pppoe,
 							uword available_payload_len);
-static void
+static int
 pppoeclient_dispatch_ref (pppoeclient_main_t *pem, u32 sup_sw_if_index)
 {
   /* The device-input arc runs on the physical port, so the feature must be
    * enabled there even when the client is configured on a VLAN
-   * sub-interface.  One refcount per physical port. */
+   * sub-interface.  Track active client refcount separately from actual
+   * feature enable state so a failed disable never strands a phantom refcount. */
   vec_validate_init_empty (pem->dispatch_refcount_by_sw_if_index, sup_sw_if_index, 0);
-  if (pem->dispatch_refcount_by_sw_if_index[sup_sw_if_index]++ == 0)
-    vnet_feature_enable_disable ("device-input", "pppoeclient-dispatch", sup_sw_if_index, 1, 0, 0);
+  vec_validate_init_empty (pem->dispatch_feature_enabled_by_sw_if_index, sup_sw_if_index, 0);
+  if (!pem->dispatch_feature_enabled_by_sw_if_index[sup_sw_if_index])
+    {
+      int rv = vnet_feature_enable_disable ("device-input", "pppoeclient-dispatch", sup_sw_if_index,
+					    1, 0, 0);
+      if (rv != 0)
+	{
+	  vlib_log (VLIB_LOG_LEVEL_ERR, pppoeclient_log_class,
+		    "failed to enable pppoeclient-dispatch on sw_if_index %u (rv=%d)",
+		    sup_sw_if_index, rv);
+	  return rv;
+	}
+      pem->dispatch_feature_enabled_by_sw_if_index[sup_sw_if_index] = 1;
+    }
+  pem->dispatch_refcount_by_sw_if_index[sup_sw_if_index]++;
+  return 0;
 }
 
 static void
@@ -128,10 +142,27 @@ pppoeclient_cache_l2_encap_len (pppoeclient_main_t *pem, u32 sw_if_index)
   pem->l2_encap_len_by_sw_if_index[sw_if_index] = cached_len;
 }
 
-static void
+static int
 pppoeclient_sup_client_list_add (pppoeclient_main_t *pem, pppoeclient_t *c, u32 client_index)
 {
   u32 sup_sw_if_index = c->sup_sw_if_index;
+
+  if (!pppoeclient_is_wildcard_client (c) && pem->dispatch_table_initialized)
+    {
+      clib_bihash_kv_8_8_t kv;
+      int rv;
+
+      kv.key = pppoeclient_make_dispatch_key (c->sup_sw_if_index, c->vlan_match.n_tags,
+					      c->vlan_match.dot1ad, c->vlan_match.outer_vlan_id,
+					      c->vlan_match.inner_vlan_id);
+      kv.value = (u64) c->sw_if_index;
+      rv = clib_bihash_add_del_8_8 (&pem->dispatch_table, &kv, 1 /* is_add */);
+      if (PREDICT_FALSE (rv != 0))
+	{
+	  clib_warning ("pppoeclient: dispatch_table insert failed (rv=%d)", rv);
+	  return VNET_API_ERROR_LIMIT_EXCEEDED;
+	}
+    }
 
   vec_validate_init_empty (pem->client_indices_by_sup_sw_if_index, sup_sw_if_index, 0);
   vec_add1 (pem->client_indices_by_sup_sw_if_index[sup_sw_if_index], client_index);
@@ -141,16 +172,8 @@ pppoeclient_sup_client_list_add (pppoeclient_main_t *pem, pppoeclient_t *c, u32 
       vec_validate_init_empty (pem->wildcard_client_indices_by_sup_sw_if_index, sup_sw_if_index, 0);
       vec_add1 (pem->wildcard_client_indices_by_sup_sw_if_index[sup_sw_if_index], client_index);
     }
-  else if (pem->dispatch_table_initialized)
-    {
-      clib_bihash_kv_8_8_t kv;
-      kv.key = pppoeclient_make_dispatch_key (c->sup_sw_if_index, c->vlan_match.n_tags,
-					      c->vlan_match.dot1ad, c->vlan_match.outer_vlan_id,
-					      c->vlan_match.inner_vlan_id);
-      kv.value = (u64) c->sw_if_index;
-      if (PREDICT_FALSE (clib_bihash_add_del_8_8 (&pem->dispatch_table, &kv, 1 /* is_add */) != 0))
-	clib_warning ("pppoeclient: dispatch_table insert failed");
-    }
+
+  return 0;
 }
 
 static void
@@ -346,10 +369,19 @@ pppoeclient_history_cli_filter_active (pppoeclient_history_cli_filter_t *filter)
 	 filter->filter_match_reason;
 }
 
+#define PPPOECLIENT_MAX_INLINE_SERVICE_NAMES 16
+
 typedef struct
 {
-  const u8 *service_name;
-  u16 service_name_len;
+  const u8 *data;
+  u16 len;
+} pppoeclient_tag_slice_t;
+
+typedef struct
+{
+  pppoeclient_tag_slice_t service_names[PPPOECLIENT_MAX_INLINE_SERVICE_NAMES];
+  pppoeclient_tag_slice_t *extra_service_names;
+  u32 service_name_count;
   u8 has_service_name;
   const u8 *ac_name;
   u16 ac_name_len;
@@ -360,8 +392,18 @@ typedef struct
   const u8 *relay_session_id;
   u16 relay_session_id_len;
   u8 has_relay_session_id;
+  u16 max_payload;
+  u8 has_max_payload;
+  u8 silent;
   u32 discovery_error;
 } pppoeclient_parsed_tags_t;
+
+static_always_inline void
+pppoeclient_parsed_tags_free (pppoeclient_parsed_tags_t *tags)
+{
+  if (tags)
+    vec_free (tags->extra_service_names);
+}
 
 static u8 pppoeclient_score_pado_candidate (pppoeclient_t *c,
 					    pppoeclient_control_match_reason_t *reason);
@@ -383,9 +425,9 @@ typedef struct
   pppoeclient_t *unique_candidate;
   pppoeclient_control_match_reason_t selected_reason;
   pppoeclient_control_match_reason_t top_match_reason;
+  u32 candidate_count;
+  u32 top_match_count;
   u8 selected_score;
-  u8 candidate_count;
-  u8 top_match_count;
   u8 top_match_score;
 } pppoeclient_fallback_selection_t;
 
@@ -405,12 +447,49 @@ pppoeclient_ac_name_compatible (pppoeclient_t *c, const pppoeclient_parsed_tags_
 }
 
 static_always_inline u8
-pppoeclient_service_name_compatible (pppoeclient_t *c, const pppoeclient_parsed_tags_t *tags)
+pppoeclient_service_name_compatible (pppoeclient_t *c, const pppoeclient_parsed_tags_t *tags,
+				     u8 is_pads)
 {
-  return (c->service_name == 0 || vec_len (c->service_name) == 0 ||
-	  (tags->has_service_name && vec_len (c->service_name) == tags->service_name_len &&
-	   (tags->service_name_len == 0 ||
-	    clib_memcmp (c->service_name, tags->service_name, tags->service_name_len) == 0)));
+  u32 want_len;
+  u32 inline_count;
+  u32 i;
+
+  /* RFC 2516 section 5.4: a successful PADS MUST carry exactly one
+   * Service-Name tag even when the client requested any service. */
+  if (is_pads)
+    {
+      if (tags->service_name_count != 1)
+	return 0;
+      if (c->service_name == 0 || vec_len (c->service_name) == 0)
+	return 1;
+      want_len = vec_len (c->service_name);
+      return (tags->service_names[0].len == want_len &&
+	      clib_memcmp (c->service_name, tags->service_names[0].data, want_len) == 0);
+    }
+
+  if (c->service_name == 0 || vec_len (c->service_name) == 0)
+    return 1;
+  if (!tags->has_service_name)
+    return 0;
+
+  want_len = vec_len (c->service_name);
+
+  inline_count = clib_min (tags->service_name_count, (u32) PPPOECLIENT_MAX_INLINE_SERVICE_NAMES);
+  for (i = 0; i < inline_count; i++)
+    {
+      if (tags->service_names[i].len == want_len &&
+	  clib_memcmp (c->service_name, tags->service_names[i].data, want_len) == 0)
+	return 1;
+    }
+
+  for (i = 0; i < vec_len (tags->extra_service_names); i++)
+    {
+      if (tags->extra_service_names[i].len == want_len &&
+	  clib_memcmp (c->service_name, tags->extra_service_names[i].data, want_len) == 0)
+	return 1;
+    }
+
+  return 0;
 }
 
 static_always_inline void
@@ -418,7 +497,8 @@ pppoeclient_fallback_selection_consider (pppoeclient_fallback_selection_t *selec
 					 pppoeclient_t *candidate,
 					 pppoeclient_control_match_reason_t reason, u8 score)
 {
-  selection->candidate_count++;
+  if (selection->candidate_count < ~0U)
+    selection->candidate_count++;
   if (selection->candidate_count == 1)
     selection->unique_candidate = candidate;
   else
@@ -434,7 +514,8 @@ pppoeclient_fallback_selection_consider (pppoeclient_fallback_selection_t *selec
     }
   else if (score == selection->top_match_score)
     {
-      selection->top_match_count++;
+      if (selection->top_match_count < ~0U)
+	selection->top_match_count++;
       selection->selected_candidate = 0;
     }
 }
@@ -470,7 +551,7 @@ pppoeclient_evaluate_hostuniqless_candidate (pppoeclient_t *candidate, u8 packet
   if (packet_code == PPPOE_PADO)
     {
       if (!pppoeclient_ac_name_compatible (candidate, tags) ||
-	  !pppoeclient_service_name_compatible (candidate, tags))
+	  !pppoeclient_service_name_compatible (candidate, tags, 0 /* is_pads */))
 	return 0;
 
       *score = pppoeclient_score_pado_candidate (candidate, reason);
@@ -480,7 +561,8 @@ pppoeclient_evaluate_hostuniqless_candidate (pppoeclient_t *candidate, u8 packet
   if (clib_memcmp (candidate->ac_mac_address, peer_mac, sizeof (candidate->ac_mac_address)) != 0)
     return 0;
 
-  if (!pppoeclient_service_name_compatible (candidate, tags))
+  if (!tags->discovery_error &&
+      !pppoeclient_service_name_compatible (candidate, tags, 1 /* is_pads */))
     return 0;
 
   *score = pppoeclient_score_pads_candidate (candidate, tags, reason);
@@ -504,7 +586,7 @@ pppoeclient_select_hostuniqless_candidate (pppoeclient_main_t *pem, u8 packet_co
       pppoeclient_control_match_reason_t reason;
       u8 score;
 
-      if (it->sw_if_index != sw_if_index || it->state != expected_state)
+      if (it->admin_stopped || it->sw_if_index != sw_if_index || it->state != expected_state)
 	continue;
 
       if (!pppoeclient_evaluate_hostuniqless_candidate (it, packet_code, peer_mac, tags, &reason,
@@ -602,7 +684,8 @@ pppoeclient_score_pads_candidate (pppoeclient_t *c, const pppoeclient_parsed_tag
 
   if (cookie_matches)
     flags |= PPPOECLIENT_MATCH_FLAG_COOKIE;
-  if (c->service_name && vec_len (c->service_name) > 0)
+  if (c->service_name && vec_len (c->service_name) > 0 && tags->has_service_name &&
+      pppoeclient_service_name_compatible (c, tags, 1 /* is_pads */))
     flags |= PPPOECLIENT_MATCH_FLAG_SERVICE_NAME;
 
   return pppoeclient_score_match_flags (flags, PPPOE_PADS, reason);
@@ -617,13 +700,62 @@ pppoeclient_dispatch_unref (pppoeclient_main_t *pem, u32 sup_sw_if_index)
   if (pem->dispatch_refcount_by_sw_if_index[sup_sw_if_index] == 0)
     return;
 
-  if (--pem->dispatch_refcount_by_sw_if_index[sup_sw_if_index] == 0)
-    vnet_feature_enable_disable ("device-input", "pppoeclient-dispatch", sup_sw_if_index, 0, 0, 0);
+  pem->dispatch_refcount_by_sw_if_index[sup_sw_if_index]--;
+  if (pem->dispatch_refcount_by_sw_if_index[sup_sw_if_index] == 0 &&
+      sup_sw_if_index < vec_len (pem->dispatch_feature_enabled_by_sw_if_index) &&
+      pem->dispatch_feature_enabled_by_sw_if_index[sup_sw_if_index])
+    {
+      int rv = vnet_feature_enable_disable ("device-input", "pppoeclient-dispatch", sup_sw_if_index,
+					    0, 0, 0);
+      if (rv != 0)
+	{
+	  vlib_log (VLIB_LOG_LEVEL_WARNING, pppoeclient_log_class,
+		    "failed to disable pppoeclient-dispatch on sw_if_index %u (rv=%d); "
+		    "will retry on next client teardown",
+		    sup_sw_if_index, rv);
+	  return;
+	}
+      pem->dispatch_feature_enabled_by_sw_if_index[sup_sw_if_index] = 0;
+    }
+}
+
+static void
+pppoeclient_reset_request_offer (pppoeclient_t *c)
+{
+  if (c->cookie_value)
+    clib_memset (c->cookie_value, 0, vec_len (c->cookie_value));
+  vec_reset_length (c->cookie_value);
+  if (c->relay_session_id)
+    clib_memset (c->relay_session_id, 0, vec_len (c->relay_session_id));
+  vec_reset_length (c->relay_session_id);
+  vec_free (c->ac_name);
+  clib_memset (c->ac_mac_address, 0, sizeof (c->ac_mac_address));
+  c->negotiated_max_payload = 0;
+  __atomic_store_n (&c->session_max_payload, 0, __ATOMIC_RELEASE);
+  __atomic_store_n (&c->effective_tx_mtu, 0, __ATOMIC_RELEASE);
+  clib_memset (&c->session_vlan, 0, sizeof (c->session_vlan));
+  clib_memset (c->tx_l2_template, 0, sizeof (c->tx_l2_template));
+  __atomic_store_n (&c->tx_l2_len, 0, __ATOMIC_RELEASE);
 }
 
 static void
 pppoeclient_clear_runtime_state (pppoeclient_t *c)
 {
+  pppoeclient_main_t *pem = &pppoeclient_main;
+  u8 barrier_taken = 0;
+
+  /* Defensive drain if called outside pppoeclient_teardown_session() while
+   * workers could still observe encapsulation fields for an active session. */
+  if ((__atomic_load_n (&c->state, __ATOMIC_ACQUIRE) == PPPOE_CLIENT_SESSION ||
+       __atomic_load_n (&c->tx_l2_len, __ATOMIC_ACQUIRE) != 0) &&
+      vlib_num_workers () > 0 && !vlib_worker_thread_barrier_held ())
+    {
+      if (__atomic_load_n (&c->state, __ATOMIC_ACQUIRE) == PPPOE_CLIENT_SESSION)
+	__atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
+      vlib_worker_thread_barrier_sync (pem->vlib_main);
+      barrier_taken = 1;
+    }
+
   pppoeclient_tw_stop (&c->discovery_timer_handle);
   c->dns1 = 0;
   c->dns2 = 0;
@@ -631,9 +763,9 @@ pppoeclient_clear_runtime_state (pppoeclient_t *c)
   ip6_address_set_zero (&c->ip6_peer_addr);
   c->ipv6_prefix_len = 0;
   c->use_peer_ipv6 = 0;
+  pppoeclient_reset_request_offer (c);
   c->next_transmit = 0;
   c->retry_count = 0;
-  clib_memset (&c->session_vlan, 0, sizeof (c->session_vlan));
 
   /* Clear cached data-plane fields so stale values are never visible
    * if the client is reused after teardown. */
@@ -641,14 +773,18 @@ pppoeclient_clear_runtime_state (pppoeclient_t *c)
   c->pending_disconnect_reason = PPPOECLIENT_DISCONNECT_NONE;
   c->ctrl_rl_window = 0;
   c->ctrl_rl_count = 0;
+
+  if (barrier_taken)
+    vlib_worker_thread_barrier_release (pem->vlib_main);
 }
 
 /*
- * Session persistence — save session_id + ac_mac to a file so that the next
- * VPP instance can send a proper PADT before starting discovery.  This is
- * necessary because vlib_put_frame_to_node() during VLIB_MAIN_LOOP_EXIT only
- * enqueues the frame; the main loop has already exited and never dispatches
- * it, so the PADT never reaches the wire.
+ * Session persistence — save (session_id, ac_mac, src_mac, linux_ifname, vlan)
+ * to a runtime file so that pppoeclient_exit() can emit a raw AF_PACKET PADT
+ * on graceful VPP shutdown.  This is necessary because vlib_put_frame_to_node()
+ * during VLIB_MAIN_LOOP_EXIT only enqueues the frame after the graph main loop
+ * has already stopped dispatching.  Startup intentionally does not transmit
+ * raw PADTs; see the shutdown-cleanup note below.
  */
 static void
 pppoeclient_session_file_path (u32 sw_if_index, u32 host_uniq, char *buf, size_t buf_len)
@@ -915,88 +1051,13 @@ pppoeclient_lower_ppp (pppoeclient_t *c)
   pppox_lower_down (c->pppox_sw_if_index);
 }
 
-typedef struct
-{
-  u32 sw_if_index;
-  u32 client_index;
-  ip6_address_t ll_addr;
-  u8 is_disable;
-} pppoeclient_ip6_link_rpc_args_t;
-
-static void
-pppoeclient_ip6_link_apply (const pppoeclient_ip6_link_rpc_args_t *a)
-{
-  pppoeclient_main_t *pem = &pppoeclient_main;
-  pppoeclient_t *c;
-
-  if (a == 0 || pem->vnet_main == 0)
-    return;
-  if (vnet_get_sw_interface_or_null (pem->vnet_main, a->sw_if_index) == 0)
-    return;
-  if (a->client_index >= vec_len (pem->clients) ||
-      pool_is_free_index (pem->clients, a->client_index))
-    return;
-
-  c = pool_elt_at_index (pem->clients, a->client_index);
-  if (c->pppox_sw_if_index != a->sw_if_index)
-    return;
-
-  if (a->is_disable)
-    {
-      if (c->ip6_link_enabled)
-	{
-	  if (ip6_link_is_enabled (a->sw_if_index))
-	    (void) ip6_link_disable (a->sw_if_index);
-	  c->ip6_link_enabled = 0;
-	}
-    }
-  else
-    {
-      u8 was_enabled;
-
-      if (__atomic_load_n (&c->state, __ATOMIC_ACQUIRE) != PPPOE_CLIENT_SESSION ||
-	  ip6_address_is_zero (&c->ip6_addr))
-	return;
-
-      was_enabled = ip6_link_is_enabled (a->sw_if_index);
-      if (ip6_link_set_local_address (a->sw_if_index, &a->ll_addr) == 0 && !was_enabled)
-	c->ip6_link_enabled = 1;
-    }
-}
-
-static void
-pppoeclient_ip6_link_rpc_cb (const pppoeclient_ip6_link_rpc_args_t *a)
-{
-  pppoeclient_ip6_link_apply (a);
-}
-
-static void
-pppoeclient_sync_ip6_link (u32 sw_if_index, u32 client_index, const ip6_address_t *ll_addr,
-			   u8 is_disable)
-{
-  pppoeclient_ip6_link_rpc_args_t args = {
-    .sw_if_index = sw_if_index,
-    .client_index = client_index,
-    .is_disable = is_disable,
-  };
-
-  if (ll_addr)
-    args.ll_addr = *ll_addr;
-
-  /* ip6_link_set_local_address() and ip6_link_disable() program FIB/MFIB and
-   * feature arcs that worker threads read locklessly; always marshal through
-   * the main-thread RPC barrier unless we already hold the worker barrier. */
-  if (vlib_get_thread_index () == 0 &&
-      (vlib_num_workers () == 0 || vlib_worker_thread_barrier_held ()))
-    pppoeclient_ip6_link_apply (&args);
-  else
-    vlib_force_rpc_call_main_thread (pppoeclient_ip6_link_rpc_cb, (u8 *) &args, sizeof (args));
-}
-
 static void
 pppoeclient_teardown_session (pppoeclient_t *c, u8 send_padt)
 {
   pppoeclient_main_t *pem = &pppoeclient_main;
+  u8 was_session = (__atomic_load_n (&c->state, __ATOMIC_ACQUIRE) == PPPOE_CLIENT_SESSION ||
+		    c->session_id != 0 || __atomic_load_n (&c->tx_l2_len, __ATOMIC_ACQUIRE) != 0);
+  u8 barrier_taken = 0;
 
   /* Close the session-duration bookkeeping before the session state is
    * cleared.  session_start_time is set to 0 on entry to SESSION only if
@@ -1033,15 +1094,25 @@ pppoeclient_teardown_session (pppoeclient_t *c, u8 send_padt)
 	}
       pppoeclient_delete_session_1 (&pem->session_table, c->sw_if_index, c->ac_mac_address,
 				    c->session_id);
-      c->session_id = 0;
     }
 
-  if (c->ip6_link_enabled && c->pppox_sw_if_index != ~0)
-    pppoeclient_sync_ip6_link (c->pppox_sw_if_index, (u32) (c - pem->clients), 0,
-			       1 /* is_disable */);
+  /* Leave SESSION state first and drain in-flight workers before zeroing
+   * session_id, tx_l2_len, tx_l2_template, ac_mac_address, or session_vlan. */
+  if (__atomic_load_n (&c->state, __ATOMIC_ACQUIRE) == PPPOE_CLIENT_SESSION)
+    __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
 
+  if (was_session && vlib_num_workers () > 0 && !vlib_worker_thread_barrier_held ())
+    {
+      vlib_worker_thread_barrier_sync (pem->vlib_main);
+      barrier_taken = 1;
+    }
+
+  c->session_id = 0;
   pppoeclient_mark_session_down (c);
   pppoeclient_clear_runtime_state (c);
+
+  if (barrier_taken)
+    vlib_worker_thread_barrier_release (pem->vlib_main);
 }
 
 static void
@@ -1155,14 +1226,104 @@ pppoeclient_set_ipv6_state (u32 pppox_sw_if_index, const ip6_address_t *ip6_addr
 
   c->ipv6_prefix_len = prefix_len;
   c->use_peer_ipv6 = (prefix_len != 0 && !ip6_address_is_zero (&c->ip6_peer_addr));
+}
 
-  /* Update the interface link-local address under the worker barrier so that
-   * DHCPv6 and other IPv6 subsystems pick up the address negotiated by IPv6CP,
-   * and disable ip6_link symmetrically on teardown when we enabled it. */
-  if (ip6_addr && !ip6_address_is_zero (ip6_addr))
-    pppoeclient_sync_ip6_link (pppox_sw_if_index, client_index, ip6_addr, 0 /* is_disable */);
-  else if (c->ip6_link_enabled)
-    pppoeclient_sync_ip6_link (pppox_sw_if_index, client_index, 0, 1 /* is_disable */);
+static u32
+pppoeclient_access_max_ppp_payload (vnet_main_t *vnm, const pppoeclient_t *c)
+{
+  u32 link_mtu = 0;
+  vnet_hw_interface_t *hw;
+  vnet_sw_interface_t *sup_sw, *sw;
+
+  if (vnm == 0 || c == 0)
+    return PPPOECLIENT_MTU_DEFAULT;
+
+  hw = vnet_get_hw_interface_or_null (vnm, c->hw_if_index);
+  if (hw && hw->max_frame_size > hw->frame_overhead)
+    link_mtu = vnet_hw_interface_get_mtu (vnm, c->hw_if_index);
+
+  sup_sw = vnet_get_sw_interface_or_null (vnm, c->sup_sw_if_index);
+  if (sup_sw && sup_sw->mtu[VNET_MTU_L3] > 0)
+    link_mtu = link_mtu ? clib_min (link_mtu, sup_sw->mtu[VNET_MTU_L3]) : sup_sw->mtu[VNET_MTU_L3];
+
+  sw = vnet_get_sw_interface_or_null (vnm, c->sw_if_index);
+  if (sw && sw->mtu[VNET_MTU_L3] > 0)
+    link_mtu = link_mtu ? clib_min (link_mtu, sw->mtu[VNET_MTU_L3]) : sw->mtu[VNET_MTU_L3];
+
+  if (link_mtu == 0)
+    return PPPOECLIENT_MTU_DEFAULT;
+
+  if (link_mtu < PPP_MIN_MRU + 8)
+    return 0;
+
+  return clib_min (link_mtu - 8, (u32) 0xffffU);
+}
+
+static u32
+pppoeclient_padr_encoded_len (u16 l2_len, const pppoeclient_t *c, u16 cookie_len, u16 relay_len,
+			      u16 max_payload)
+{
+  u16 service_name_len = c->service_name ? vec_len (c->service_name) : 0;
+  u8 include_max_payload = (max_payload > PPPOECLIENT_MTU_DEFAULT);
+
+  return l2_len + sizeof (pppoe_header_t) + sizeof (pppoe_tag_header_t) + service_name_len +
+	 sizeof (pppoe_tag_header_t) + sizeof (u32) +
+	 (cookie_len ? sizeof (pppoe_tag_header_t) + cookie_len : 0) +
+	 (relay_len ? sizeof (pppoe_tag_header_t) + relay_len : 0) +
+	 (include_max_payload ? sizeof (pppoe_tag_header_t) + sizeof (u16) : 0);
+}
+
+void
+pppoeclient_set_effective_tx_mtu (u32 pppox_sw_if_index, u32 l3_mtu)
+{
+  pppoeclient_main_t *pem = &pppoeclient_main;
+  pppoeclient_t *c;
+  u32 cap;
+
+  c = pppoeclient_get_client_by_pppox_sw_if_index (pem, pppox_sw_if_index, 0);
+  if (c == 0)
+    return;
+
+  if (__atomic_load_n (&c->state, __ATOMIC_ACQUIRE) != PPPOE_CLIENT_SESSION)
+    {
+      __atomic_store_n (&c->effective_tx_mtu, 0, __ATOMIC_RELEASE);
+      return;
+    }
+
+  /* Cache only session/LCP/configured MTU bounds; TX paths clamp against the
+   * live access carrier MTU per packet so a temporary carrier drop to <136B
+   * never writes 0 here and erases a lower negotiated LCP peer MRU. */
+  cap = __atomic_load_n (&c->session_max_payload, __ATOMIC_ACQUIRE);
+  if (cap == 0)
+    cap = PPPOECLIENT_MTU_DEFAULT;
+  if (l3_mtu > 0 && l3_mtu < cap)
+    cap = l3_mtu;
+  if (c->mtu > 0 && c->mtu < cap)
+    cap = c->mtu;
+  if (cap < PPP_MIN_MRU)
+    cap = PPP_MIN_MRU;
+  __atomic_store_n (&c->effective_tx_mtu, (u16) clib_min (cap, (u32) 0xffffU), __ATOMIC_RELEASE);
+}
+
+static u16
+pppoeclient_requested_max_payload (vnet_main_t *vnm, const pppoeclient_t *c)
+{
+  u32 desired;
+  u32 carrier_max;
+
+  if (c == 0)
+    return 0;
+
+  desired = clib_max (c->mtu, c->mru);
+  if (desired <= PPPOECLIENT_MTU_DEFAULT)
+    return 0;
+
+  carrier_max = pppoeclient_access_max_ppp_payload (vnm, c);
+  desired = clib_min (desired, carrier_max);
+  if (desired <= PPPOECLIENT_MTU_DEFAULT)
+    return 0;
+
+  return (u16) clib_min (desired, (u32) 0xffffU);
 }
 
 static_always_inline void
@@ -1259,9 +1420,13 @@ send_pppoe_pkt (pppoeclient_main_t *pem, pppoeclient_t *c, u8 packet_code, u16 s
 	u16 relay_len = (packet_code == PPPOE_PADR && vec_len (c->relay_session_id)) ?
 			  vec_len (c->relay_session_id) :
 			  0;
-	u8 include_max_payload =
-	  ((packet_code == PPPOE_PADI || packet_code == PPPOE_PADR) &&
-	   (c->mtu > PPPOECLIENT_MTU_DEFAULT || c->mru > PPPOECLIENT_MTU_DEFAULT));
+	u16 tx_max_payload = 0;
+	if (packet_code == PPPOE_PADI)
+	  tx_max_payload = pppoeclient_requested_max_payload (vnm, c);
+	else if (packet_code == PPPOE_PADR && c->negotiated_max_payload > PPPOECLIENT_MTU_DEFAULT)
+	  tx_max_payload = (u16) clib_min ((u32) c->negotiated_max_payload,
+					   pppoeclient_access_max_ppp_payload (vnm, c));
+	u8 include_max_payload = (tx_max_payload > PPPOECLIENT_MTU_DEFAULT);
 	u32 host_uniq_net = clib_host_to_net_u32 (c->host_uniq);
 
 	/* Compute total packet size BEFORE writing to catch overflow early. */
@@ -1273,12 +1438,14 @@ send_pppoe_pkt (pppoeclient_main_t *pem, pppoeclient_t *c, u8 packet_code, u16 s
 
 	if (PREDICT_FALSE (total_len > vlib_buffer_get_default_data_size (vm)))
 	  {
+	    vlib_node_increment_counter (vm, pppoeclient_discovery_input_node.index,
+					 PPPOECLIENT_ERROR_BAD_LENGTH, 1);
 	    vlib_log (VLIB_LOG_LEVEL_WARNING, pppoeclient_log_class,
 		      "discovery pkt too large (%u > %u), dropping", total_len,
 		      vlib_buffer_get_default_data_size (vm));
 	    vlib_buffer_free (vm, &bi, 1);
 	    vlib_frame_free (vm, f);
-	    return -1;
+	    return -2;
 	  }
 
 	/* add ServiceName tag. zero length means "accept any service" per RFC 2516. */
@@ -1299,11 +1466,10 @@ send_pppoe_pkt (pppoeclient_main_t *pem, pppoeclient_t *c, u8 packet_code, u16 s
 	  pppoeclient_append_tlv (&cursor, &tags_len, PPPOE_TAG_RELAY_SESSION_ID,
 				  c->relay_session_id, relay_len);
 
-	/* RFC 4638: advertise PPP-Max-Payload when MTU/MRU > 1492. */
+	/* RFC 4638: advertise PPP-Max-Payload when MTU/MRU > 1492 and carrier allows it. */
 	if (include_max_payload)
 	  {
-	    u16 max_payload =
-	      clib_host_to_net_u16 ((u16) clib_min (0xffffu, clib_max (c->mtu, c->mru)));
+	    u16 max_payload = clib_host_to_net_u16 (tx_max_payload);
 	    pppoeclient_append_tlv (&cursor, &tags_len, PPPOE_TAG_PPP_MAX_PAYLOAD, &max_payload,
 				    sizeof (max_payload));
 	  }
@@ -1333,7 +1499,7 @@ send_pppoe_pkt (pppoeclient_main_t *pem, pppoeclient_t *c, u8 packet_code, u16 s
  * @ppp_data: PPP payload (protocol field + data, no address/control)
  * @ppp_len: length of ppp_data
  */
-void
+int
 pppoeclient_output_ctrl_pkt (u32 pppox_sw_if_index, u8 *ppp_data, int ppp_len)
 {
   pppoeclient_main_t *pem = &pppoeclient_main;
@@ -1350,14 +1516,44 @@ pppoeclient_output_ctrl_pkt (u32 pppox_sw_if_index, u8 *ppp_data, int ppp_len)
 
   c = pppoeclient_get_client_by_pppox_sw_if_index (pem, pppox_sw_if_index, 0);
   if (c == 0 || __atomic_load_n (&c->state, __ATOMIC_ACQUIRE) != PPPOE_CLIENT_SESSION)
-    return;
+    return -1;
+
+  {
+    u32 max_ctrl_payload = __atomic_load_n (&c->effective_tx_mtu, __ATOMIC_ACQUIRE);
+    u32 session_cap = __atomic_load_n (&c->session_max_payload, __ATOMIC_ACQUIRE);
+    u32 carrier_max = pppoeclient_access_max_ppp_payload (vnm, c);
+
+    if (PREDICT_FALSE (carrier_max < PPP_MIN_MRU))
+      {
+	vlib_log (VLIB_LOG_LEVEL_WARNING, pppoeclient_log_class,
+		  "access carrier MTU too small for ctrl pkt (carrier_max=%u), dropping",
+		  carrier_max);
+	return -1;
+      }
+
+    if (session_cap == 0)
+      session_cap = PPPOECLIENT_MTU_DEFAULT;
+    if (max_ctrl_payload == 0 || session_cap < max_ctrl_payload)
+      max_ctrl_payload = session_cap;
+    if (carrier_max < max_ctrl_payload)
+      max_ctrl_payload = carrier_max;
+
+    if (PREDICT_FALSE (ppp_len < (int) sizeof (u16) ||
+		       (u32) ppp_len > max_ctrl_payload + sizeof (u16)))
+      {
+	vlib_log (VLIB_LOG_LEVEL_WARNING, pppoeclient_log_class,
+		  "ctrl pkt exceeds effective payload cap (%d > %u), dropping", ppp_len,
+		  max_ctrl_payload + (u32) sizeof (u16));
+	return -1;
+      }
+  }
 
   hw = vnet_get_sup_hw_interface (vnm, c->sw_if_index);
   if (PREDICT_FALSE (hw == 0))
-    return;
+    return -1;
 
   if (vlib_buffer_alloc (vm, &bi, 1) != 1)
-    return;
+    return -1;
 
   b = vlib_get_buffer (vm, bi);
   ASSERT (b->current_data == 0);
@@ -1376,7 +1572,7 @@ pppoeclient_output_ctrl_pkt (u32 pppox_sw_if_index, u8 *ppp_data, int ppp_len)
 		vlib_buffer_get_default_data_size (vm));
       vlib_buffer_free (vm, &bi, 1);
       vlib_frame_free (vm, f);
-      return;
+      return -1;
     }
 
   clib_memcpy (src_mac, hw->hw_address, 6);
@@ -1397,6 +1593,7 @@ pppoeclient_output_ctrl_pkt (u32 pppox_sw_if_index, u8 *ppp_data, int ppp_len)
   f->n_vectors = 1;
 
   vlib_put_frame_to_node (vm, hw->output_node_index, f);
+  return 0;
 }
 
 u8
@@ -1419,15 +1616,14 @@ pppoeclient_get_access_mac (u32 client_index, u8 mac_out[6])
 }
 
 /*
- * Stale-session cleanup is handled exclusively by pppoeclient_exit():
- * when VPP shuts down gracefully, the exit function reads the session file
- * and sends a raw PADT.  We intentionally do NOT send stale PADT at startup
- * because raw AF_PACKET requires the Linux interface to be UP, which breaks
- * RDMA ibverbs receive path when VPP is running.
+ * Shutdown PADT cleanup is handled exclusively by pppoeclient_exit():
+ * when VPP shuts down gracefully, the exit function reads the persisted
+ * session file and sends a raw AF_PACKET PADT on the Linux netdev.  Startup
+ * intentionally does not send raw PADTs because bringing the Linux interface
+ * UP via AF_PACKET interferes with active RDMA ibverbs receive paths.
  *
- * If VPP crashes (no exit function), stale sessions will be cleared by
- * BAS timeout, or the operator can use an external tool (e.g., iKuai)
- * to clear them before restarting VPP.
+ * If VPP crashes before pppoeclient_exit() runs, stale sessions are cleared
+ * by BAS keepalive timeout or an external cleanup tool prior to restart.
  */
 
 static int
@@ -1462,22 +1658,36 @@ pppoeclient_request_state (pppoeclient_main_t *pem, pppoeclient_t *c, f64 now)
 {
   /*
    * State machine "REQUEST" state. Send a PADR packet
-   * with back-off: 1s → 2s → 4s → 8s, then fall back to DISCOVERY.
+   * with back-off: 1s -> 2s -> 4s -> 8s, then fall back to DISCOVERY.
    */
-  if (send_pppoe_pkt (pem, c, PPPOE_PADR, 0, 0 /* is_broadcast */) != 0)
+  int send_rv = send_pppoe_pkt (pem, c, PPPOE_PADR, 0, 0 /* is_broadcast */);
+  if (send_rv == -2)
     {
-      /* Same "didn't hit the wire" short-circuit as in DISCOVERY. */
+      /* Permanent PADR oversize error (e.g. oversized cookie/relay): drop the
+       * unencodable offer and fall back to DISCOVERY immediately. */
+      pppoeclient_reset_request_offer (c);
+      __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
       c->next_transmit = now + 1.0;
+      c->retry_count = 0;
       return 0;
     }
 
   c->retry_count++;
   if (c->retry_count > 7)
     {
+      pppoeclient_reset_request_offer (c);
       __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
       c->next_transmit = now;
       c->retry_count = 0;
       return 1;
+    }
+
+  if (send_rv != 0)
+    {
+      /* Transient link-down / buffer-alloc failure: poll again in 1s, bounded
+       * by the retry_count budget above so REQUEST cannot spin forever. */
+      c->next_transmit = now + 1.0;
+      return 0;
     }
 
   f64 backoff;
@@ -1597,6 +1807,7 @@ pppoeclient_sm (f64 now, uword pool_index)
 	  vlib_log (VLIB_LOG_LEVEL_DEBUG, pppoeclient_log_class,
 		    "client %u discovery timeout (%us) elapsed, restarting PADI cycle",
 		    (u32) (c - pem->clients), c->timeout);
+	  pppoeclient_reset_request_offer (c);
 	  __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
 	  c->retry_count = 0;
 	  c->discovery_start_time = now;
@@ -1849,25 +2060,6 @@ VLIB_REGISTER_NODE (pppoeclient_process_node, static) = {
   .process_log2_n_stack_bytes = 18,
 };
 
-/* Bytes actually available after the PPPoE header.  Callers may hand us a
- * buffer whose current_data was reset back to the L2 header (or advanced to
- * the PPPoE header), so derive the span from the pppoe pointer itself
- * instead of assuming b->current_length starts at the PPPoE header. */
-static_always_inline u32
-pppoeclient_pppoe_available_len (vlib_buffer_t *b, const pppoe_header_t *pppoe)
-{
-  const u8 *cur = vlib_buffer_get_current (b);
-  const u8 *p = (const u8 *) pppoe;
-  uword offset;
-
-  if (p < cur)
-    return 0;
-  offset = (uword) (p - cur);
-  if (offset + sizeof (*pppoe) > b->current_length)
-    return 0;
-  return b->current_length - (u32) offset - sizeof (*pppoe);
-}
-
 int
 parse_pppoe_packet (pppoe_header_t *pppoe, u32 available_len, parse_func *func, void *extra)
 {
@@ -1888,12 +2080,14 @@ parse_pppoe_packet (pppoe_header_t *pppoe, u32 available_len, parse_func *func, 
     }
 
   cur_tag = payload = (unsigned char *) (pppoe + 1);
-  while (cur_tag - payload + sizeof (pppoe_tag_header_t) <= len)
+  while ((u32) (cur_tag - payload) + sizeof (pppoe_tag_header_t) <= (u32) len)
     {
       tag_type = clib_net_to_host_u16 (clib_mem_unaligned (cur_tag, u16));
       tag_len = clib_net_to_host_u16 (clib_mem_unaligned (cur_tag + 2, u16));
       if (tag_type == PPPOE_TAG_END_OF_LIST)
 	{
+	  if (tag_len != 0)
+	    return -1;
 	  return 0;
 	}
 
@@ -1904,6 +2098,9 @@ parse_pppoe_packet (pppoe_header_t *pppoe, u32 available_len, parse_func *func, 
       func (tag_type, tag_len, cur_tag + sizeof (pppoe_tag_header_t), extra);
       cur_tag = cur_tag + sizeof (pppoe_tag_header_t) + tag_len;
     }
+
+  if (cur_tag - payload != len)
+    return -1;
 
   return 0;
 }
@@ -1947,9 +2144,15 @@ parse_discovery_tag_views (u16 type, u16 len, unsigned char *data, void *extra)
   switch (type)
     {
     case PPPOE_TAG_SERVICE_NAME:
-      tags->service_name = data;
-      tags->service_name_len = len;
-      tags->has_service_name = 1;
+      {
+	pppoeclient_tag_slice_t slice = { .data = data, .len = len };
+	if (tags->service_name_count < PPPOECLIENT_MAX_INLINE_SERVICE_NAMES)
+	  tags->service_names[tags->service_name_count] = slice;
+	else
+	  vec_add1 (tags->extra_service_names, slice);
+	tags->service_name_count++;
+	tags->has_service_name = 1;
+      }
       break;
     case PPPOE_TAG_AC_NAME:
       tags->ac_name = data;
@@ -1966,49 +2169,27 @@ parse_discovery_tag_views (u16 type, u16 len, unsigned char *data, void *extra)
       tags->relay_session_id_len = len;
       tags->has_relay_session_id = 1;
       break;
+    case PPPOE_TAG_PPP_MAX_PAYLOAD:
+      if (len == sizeof (u16))
+	{
+	  tags->max_payload = clib_net_to_host_u16 (clib_mem_unaligned (data, u16));
+	  tags->has_max_payload = 1;
+	}
+      break;
     case PPPOE_TAG_SERVICE_NAME_ERROR:
-      pppoeclient_log_error_tag ("Service-Name-Error", data, len);
+      if (!tags->silent)
+	pppoeclient_log_error_tag ("Service-Name-Error", data, len);
       tags->discovery_error = PPPOECLIENT_ERROR_SERVICE_NAME_ERROR;
       break;
     case PPPOE_TAG_AC_SYSTEM_ERROR:
-      pppoeclient_log_error_tag ("AC-System-Error", data, len);
+      if (!tags->silent)
+	pppoeclient_log_error_tag ("AC-System-Error", data, len);
       tags->discovery_error = PPPOECLIENT_ERROR_AC_SYSTEM_ERROR;
       break;
     case PPPOE_TAG_GENERIC_ERROR:
-      pppoeclient_log_error_tag ("Generic-Error", data, len);
+      if (!tags->silent)
+	pppoeclient_log_error_tag ("Generic-Error", data, len);
       tags->discovery_error = PPPOECLIENT_ERROR_GENERIC_ERROR;
-      break;
-    default:
-      break;
-    }
-}
-
-static void
-parse_discovery_tag_views_silent (u16 type, u16 len, unsigned char *data, void *extra)
-{
-  pppoeclient_parsed_tags_t *tags = (pppoeclient_parsed_tags_t *) extra;
-
-  switch (type)
-    {
-    case PPPOE_TAG_SERVICE_NAME:
-      tags->service_name = data;
-      tags->service_name_len = len;
-      tags->has_service_name = 1;
-      break;
-    case PPPOE_TAG_AC_NAME:
-      tags->ac_name = data;
-      tags->ac_name_len = len;
-      tags->has_ac_name = 1;
-      break;
-    case PPPOE_TAG_AC_COOKIE:
-      tags->cookie = data;
-      tags->cookie_len = len;
-      tags->has_cookie = 1;
-      break;
-    case PPPOE_TAG_RELAY_SESSION_ID:
-      tags->relay_session_id = data;
-      tags->relay_session_id_len = len;
-      tags->has_relay_session_id = 1;
       break;
     default:
       break;
@@ -2736,7 +2917,7 @@ pppoeclient_get_rx_eth_header (vlib_buffer_t *b)
 static void
 pppoeclient_record_malformed_discovery_event (pppoeclient_main_t *pem, u8 packet_code,
 					      u32 sw_if_index, pppoe_header_t *pppoe,
-					      vlib_buffer_t *b)
+					      u32 avail_payload_len, vlib_buffer_t *b)
 {
   pppoeclient_control_event_t event_summary;
   pppoeclient_t *malformed_client = 0;
@@ -2748,8 +2929,7 @@ pppoeclient_record_malformed_discovery_event (pppoeclient_main_t *pem, u8 packet
   clib_memset (&event_summary, 0, sizeof (event_summary));
   event_summary.disposition = PPPOECLIENT_CONTROL_DISPOSITION_ERROR;
   event_summary.parse_error = 1;
-  pppoeclient_control_event_capture_raw_tags (&event_summary, pppoe,
-					      pppoeclient_pppoe_available_len (b, pppoe));
+  pppoeclient_control_event_capture_raw_tags (&event_summary, pppoe, avail_payload_len);
 
   eth_hdr = pppoeclient_get_rx_eth_header (b);
   if (eth_hdr)
@@ -2777,7 +2957,8 @@ pppoeclient_record_malformed_discovery_event (pppoeclient_main_t *pem, u8 packet
 
 static int
 pppoeclient_parse_and_record_client_control_event (pppoeclient_t *c, u8 packet_code,
-						   pppoe_header_t *pppoe, vlib_buffer_t *b,
+						   pppoe_header_t *pppoe, u32 avail_payload_len,
+						   vlib_buffer_t *b,
 						   pppoeclient_control_event_t *event_summary,
 						   ethernet_header_t **eth_hdr)
 {
@@ -2805,10 +2986,9 @@ pppoeclient_parse_and_record_client_control_event (pppoeclient_t *c, u8 packet_c
   event_summary->top_match_count = preserved.top_match_count;
   event_summary->top_match_reason = preserved.top_match_reason;
   event_summary->top_match_score = preserved.top_match_score;
-  pppoeclient_control_event_capture_raw_tags (event_summary, pppoe,
-					      pppoeclient_pppoe_available_len (b, pppoe));
-  parse_result = parse_pppoe_packet (pppoe, pppoeclient_pppoe_available_len (b, pppoe),
-				     parse_control_event_tags, event_summary);
+  pppoeclient_control_event_capture_raw_tags (event_summary, pppoe, avail_payload_len);
+  parse_result =
+    parse_pppoe_packet (pppoe, avail_payload_len, parse_control_event_tags, event_summary);
   *eth_hdr = pppoeclient_get_rx_eth_header (b);
   if (*eth_hdr)
     peer_mac = (*eth_hdr)->src_address;
@@ -2852,6 +3032,31 @@ pppoeclient_learn_vlan_from_buffer (pppoeclient_t *c, vlib_buffer_t *b)
   c->session_vlan.valid = 1;
 }
 
+static u16
+pppoeclient_rx_l2_len_from_buffer (vnet_main_t *vnm, const pppoeclient_t *c, vlib_buffer_t *b)
+{
+  pppoeclient_l2_tags_t rx_tags = { 0 };
+  i16 l2_off = vnet_buffer (b)->l2_hdr_offset;
+  i16 saved_data = b->current_data;
+  u16 saved_len = b->current_length;
+  word end_off = (word) saved_data + (word) saved_len;
+
+  if (!pppoeclient_is_wildcard_client (c))
+    return pppoeclient_get_client_tx_l2_len (vnm, c);
+
+  if (PREDICT_FALSE (l2_off < -VLIB_BUFFER_PRE_DATA_SIZE ||
+		     (word) l2_off + (word) sizeof (ethernet_header_t) > end_off))
+    return pppoeclient_get_client_tx_l2_len (vnm, c);
+
+  b->current_data = l2_off;
+  b->current_length = (u16) (end_off - (word) l2_off);
+  (void) pppoeclient_get_l2_info (b, 0, 0, 0, 0, &rx_tags);
+  b->current_data = saved_data;
+  b->current_length = saved_len;
+
+  return (u16) (sizeof (ethernet_header_t) + rx_tags.n_tags * sizeof (ethernet_vlan_header_t));
+}
+
 /* Return a multiplier in [1 - fraction, 1 + fraction] using the plugin RNG.
  * fraction <= 0 disables jitter (returns 1.0 exactly). Larger than 0.5 is
  * clamped because a factor <= 0 would cause instant retry. */
@@ -2870,7 +3075,7 @@ pppoeclient_backoff_jitter_factor (f64 fraction, u32 *seed)
 }
 
 int
-consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
+consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe, u32 pppoe_total_len)
 {
   pppoeclient_main_t *pem = &pppoeclient_main;
   pppoeclient_t *c;
@@ -2882,11 +3087,16 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
   ethernet_header_t *eth_hdr = 0;
   uword client_id = ~0;
   int parse_result;
+  u32 avail_payload_len;
   pppoeclient_control_event_t event_summary = { 0 };
   pppoeclient_parsed_tags_t parsed_tags = { 0 };
 
+  (void) bi;
   if (PREDICT_FALSE (!pem->lazy_initialized))
     return PPPOECLIENT_ERROR_NO_SUCH_CLIENT;
+
+  avail_payload_len =
+    (pppoe_total_len >= sizeof (*pppoe)) ? (pppoe_total_len - (u32) sizeof (*pppoe)) : 0;
 
   eth_hdr = pppoeclient_get_rx_eth_header (b);
   if (PREDICT_FALSE (eth_hdr == 0))
@@ -2908,11 +3118,11 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
     case PPPOE_PADO:
     case PPPOE_PADS: /* for pads, we still have to lookup client by sw_if_index and host_uniq. */
       sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
-      parse_result = parse_pppoe_packet (pppoe, pppoeclient_pppoe_available_len (b, pppoe),
-					 parse_for_host_uniq, &host_uniq);
+      parse_result = parse_pppoe_packet (pppoe, avail_payload_len, parse_for_host_uniq, &host_uniq);
       if (parse_result < 0)
 	{
-	  pppoeclient_record_malformed_discovery_event (pem, packet_code, sw_if_index, pppoe, b);
+	  pppoeclient_record_malformed_discovery_event (pem, packet_code, sw_if_index, pppoe,
+							avail_payload_len, b);
 	  return PPPOECLIENT_ERROR_MALFORMED_TAGS;
 	}
       pppoeclient_lookup_1 (&pem->client_table, sw_if_index, host_uniq, &result);
@@ -2930,26 +3140,26 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  if (host_uniq == 0)
 	    {
 	      pppoeclient_fallback_selection_t selection;
-	      pppoeclient_parsed_tags_t candidate_tags = { 0 };
+	      pppoeclient_parsed_tags_t candidate_tags = { .silent = 1 };
 
 	      clib_memset (&event_summary, 0, sizeof (event_summary));
-	      pppoeclient_control_event_capture_raw_tags (
-		&event_summary, pppoe, pppoeclient_pppoe_available_len (b, pppoe));
-	      parse_result = parse_pppoe_packet (pppoe, pppoeclient_pppoe_available_len (b, pppoe),
-						 parse_control_event_tags, &event_summary);
+	      pppoeclient_control_event_capture_raw_tags (&event_summary, pppoe, avail_payload_len);
+	      parse_result = parse_pppoe_packet (pppoe, avail_payload_len, parse_control_event_tags,
+						 &event_summary);
 	      if (parse_result < 0)
 		{
 		  pppoeclient_record_malformed_discovery_event (pem, packet_code, sw_if_index,
-								pppoe, b);
+								pppoe, avail_payload_len, b);
 		  return PPPOECLIENT_ERROR_MALFORMED_TAGS;
 		}
-	      (void) parse_pppoe_packet (pppoe, pppoeclient_pppoe_available_len (b, pppoe),
-					 parse_discovery_tag_views_silent, &candidate_tags);
+	      (void) parse_pppoe_packet (pppoe, avail_payload_len, parse_discovery_tag_views,
+					 &candidate_tags);
 
 	      c = pppoeclient_select_hostuniqless_candidate (
 		pem, pppoe->code, sw_if_index,
 		(pppoe->code == PPPOE_PADS) ? eth_hdr->src_address : 0, &candidate_tags,
 		&selection);
+	      pppoeclient_parsed_tags_free (&candidate_tags);
 
 	      pppoeclient_fill_fallback_selection_summary (&event_summary, &selection);
 
@@ -3028,41 +3238,79 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  break;
 	}
 
-      parse_result = pppoeclient_parse_and_record_client_control_event (c, packet_code, pppoe, b,
-									&event_summary, &eth_hdr);
+      parse_result = pppoeclient_parse_and_record_client_control_event (
+	c, packet_code, pppoe, avail_payload_len, b, &event_summary, &eth_hdr);
       if (parse_result < 0 || PREDICT_FALSE (eth_hdr == 0))
 	return PPPOECLIENT_ERROR_MALFORMED_TAGS;
 
       clib_memset (&parsed_tags, 0, sizeof (parsed_tags));
-      parse_result = parse_pppoe_packet (pppoe, pppoeclient_pppoe_available_len (b, pppoe),
-					 parse_discovery_tag_views, &parsed_tags);
+      parse_result =
+	parse_pppoe_packet (pppoe, avail_payload_len, parse_discovery_tag_views, &parsed_tags);
       if (parse_result < 0)
-	return PPPOECLIENT_ERROR_MALFORMED_TAGS;
+	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
+	  return PPPOECLIENT_ERROR_MALFORMED_TAGS;
+	}
 
       /* Drop PADO that carried an error tag (RFC 2516 section 5.4) */
       if (parsed_tags.discovery_error)
 	{
 	  c->discovery_error = parsed_tags.discovery_error;
+	  pppoeclient_parsed_tags_free (&parsed_tags);
 	  pppoeclient_update_latest_control_disposition (c, PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
 	  return c->discovery_error;
 	}
 
       if (vec_len (c->ac_name_filter) > 0 && !pppoeclient_ac_name_compatible (c, &parsed_tags))
 	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
 	  pppoeclient_update_latest_control_disposition (c,
 							 PPPOECLIENT_CONTROL_DISPOSITION_IGNORED);
 	  break;
 	}
 
-      if (vec_len (c->service_name) > 0 && !pppoeclient_service_name_compatible (c, &parsed_tags))
+      if (vec_len (c->service_name) > 0 &&
+	  !pppoeclient_service_name_compatible (c, &parsed_tags, 0 /* is_pads */))
 	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
 	  pppoeclient_update_latest_control_disposition (c,
 							 PPPOECLIENT_CONTROL_DISPOSITION_IGNORED);
 	  break;
 	}
 
-      /* Commit PADO tags only after passing all admission filters. */
-      c->discovery_error = 0;
+      /* Reject PADO whose echoed Cookie + Relay-Session-Id cannot fit into a
+       * single PADR buffer, so REQUEST cannot spin on permanent encode errors. */
+      {
+	u16 req_payload = pppoeclient_requested_max_payload (pem->vnet_main, c);
+	u16 offer_max_payload = 0;
+	u16 pado_cookie_len = parsed_tags.has_cookie ? parsed_tags.cookie_len : 0;
+	u16 pado_relay_len =
+	  parsed_tags.has_relay_session_id ? parsed_tags.relay_session_id_len : 0;
+	u32 padr_len;
+
+	if (req_payload > PPPOECLIENT_MTU_DEFAULT && parsed_tags.has_max_payload &&
+	    parsed_tags.max_payload > PPPOECLIENT_MTU_DEFAULT)
+	  offer_max_payload = clib_min (parsed_tags.max_payload, req_payload);
+
+	u16 rx_l2_len = pppoeclient_rx_l2_len_from_buffer (pem->vnet_main, c, b);
+	padr_len = pppoeclient_padr_encoded_len (rx_l2_len, c, pado_cookie_len, pado_relay_len,
+						 offer_max_payload);
+	if (PREDICT_FALSE (padr_len > vlib_buffer_get_default_data_size (pem->vlib_main)))
+	  {
+	    vlib_log (VLIB_LOG_LEVEL_WARNING, pppoeclient_log_class,
+		      "PADO cookie/relay too large for PADR (%u > %u), rejecting offer", padr_len,
+		      vlib_buffer_get_default_data_size (pem->vlib_main));
+	    pppoeclient_parsed_tags_free (&parsed_tags);
+	    pppoeclient_update_latest_control_disposition (c,
+							   PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
+	    return PPPOECLIENT_ERROR_BAD_LENGTH;
+	  }
+
+	/* Commit PADO tags only after passing all admission filters. */
+	c->discovery_error = 0;
+	c->negotiated_max_payload = offer_max_payload;
+      }
+
       if (c->cookie_value)
 	clib_memset (c->cookie_value, 0, vec_len (c->cookie_value));
       vec_reset_length (c->cookie_value);
@@ -3088,6 +3336,7 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  vec_validate (c->ac_name, parsed_tags.ac_name_len - 1);
 	  clib_memcpy (c->ac_name, parsed_tags.ac_name, parsed_tags.ac_name_len);
 	}
+      pppoeclient_parsed_tags_free (&parsed_tags);
 
       /* Record the selected AC MAC address and learned VLAN (for wildcard
        * sub-interfaces) so PADR/session frames use the exact AC and VLAN. */
@@ -3111,7 +3360,7 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	    break;
 
 	  parse_result = pppoeclient_parse_and_record_client_control_event (
-	    c, packet_code, pppoe, b, &event_summary, &eth_hdr);
+	    c, packet_code, pppoe, avail_payload_len, b, &event_summary, &eth_hdr);
 	  if (parse_result < 0)
 	    return PPPOECLIENT_ERROR_MALFORMED_TAGS;
 	  pppoeclient_update_latest_control_disposition (c,
@@ -3130,8 +3379,8 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  break;
 	}
 
-      parse_result = pppoeclient_parse_and_record_client_control_event (c, packet_code, pppoe, b,
-									&event_summary, &eth_hdr);
+      parse_result = pppoeclient_parse_and_record_client_control_event (
+	c, packet_code, pppoe, avail_payload_len, b, &event_summary, &eth_hdr);
       if (parse_result < 0 || PREDICT_FALSE (eth_hdr == 0))
 	return PPPOECLIENT_ERROR_MALFORMED_TAGS;
 
@@ -3148,16 +3397,12 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	}
 
       clib_memset (&parsed_tags, 0, sizeof (parsed_tags));
-      parse_result = parse_pppoe_packet (pppoe, pppoeclient_pppoe_available_len (b, pppoe),
-					 parse_discovery_tag_views, &parsed_tags);
+      parse_result =
+	parse_pppoe_packet (pppoe, avail_payload_len, parse_discovery_tag_views, &parsed_tags);
       if (parse_result < 0)
-	return PPPOECLIENT_ERROR_MALFORMED_TAGS;
-
-      if (vec_len (c->service_name) > 0 && !pppoeclient_service_name_compatible (c, &parsed_tags))
 	{
-	  pppoeclient_update_latest_control_disposition (c,
-							 PPPOECLIENT_CONTROL_DISPOSITION_IGNORED);
-	  break;
+	  pppoeclient_parsed_tags_free (&parsed_tags);
+	  return PPPOECLIENT_ERROR_MALFORMED_TAGS;
 	}
 
       /* RFC 2516 section 6.1.1 (0x0104): verify AC-Cookie against the full
@@ -3166,15 +3411,20 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  (vec_len (c->cookie_value) != parsed_tags.cookie_len ||
 	   clib_memcmp (c->cookie_value, parsed_tags.cookie, parsed_tags.cookie_len) != 0))
 	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
 	  pppoeclient_update_latest_control_disposition (c,
 							 PPPOECLIENT_CONTROL_DISPOSITION_IGNORED);
 	  break;
 	}
 
-      /* Check for error tags in PADS (RFC 2516 section 5.4) */
+      /* Check for error tags in PADS BEFORE requiring Service-Name (RFC 2516
+       * section 5.4: error PADS carries an error tag and need not echo
+       * Service-Name). */
       if (parsed_tags.discovery_error)
 	{
 	  c->discovery_error = parsed_tags.discovery_error;
+	  pppoeclient_parsed_tags_free (&parsed_tags);
+	  pppoeclient_reset_request_offer (c);
 	  pppoeclient_update_latest_control_disposition (c, PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
 	  __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
 	  c->retry_count = 0;
@@ -3186,10 +3436,19 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  return c->discovery_error;
 	}
 
+      if (!pppoeclient_service_name_compatible (c, &parsed_tags, 1 /* is_pads */))
+	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
+	  pppoeclient_update_latest_control_disposition (c,
+							 PPPOECLIENT_CONTROL_DISPOSITION_IGNORED);
+	  break;
+	}
+
       c->session_id = clib_net_to_host_u16 (pppoe->session_id);
       /* RFC 2516 says session id MUST NOT be zero or 0xFFFF. */
       if (c->session_id == 0 || c->session_id == 0xFFFF)
 	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
 	  pppoeclient_update_latest_control_disposition (c, PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
 	  c->session_id = 0;
 	  if (c->next_transmit <= now)
@@ -3204,6 +3463,7 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 				    c->session_id, &result);
       if (PREDICT_FALSE (result.fields.client_index != ~0))
 	{
+	  pppoeclient_parsed_tags_free (&parsed_tags);
 	  pppoeclient_update_latest_control_disposition (c, PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
 	  c->session_id = 0;
 	  __atomic_store_n (&c->state, PPPOE_CLIENT_REQUEST, __ATOMIC_RELEASE);
@@ -3222,10 +3482,79 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
 	  clib_memcpy (c->ac_name, parsed_tags.ac_name, parsed_tags.ac_name_len);
 	}
 
+      /* RFC 4638: confirm PPP-Max-Payload > 1492 only when requested, offered
+       * by PADO, echoed by PADS, and supported by the underlying access link. */
+      u16 session_max_payload;
+      {
+	u32 carrier_max = pppoeclient_access_max_ppp_payload (pem->vnet_main, c);
+	u16 req_payload = pppoeclient_requested_max_payload (pem->vnet_main, c);
+
+	if (carrier_max < PPP_MIN_MRU)
+	  {
+	    vlib_log (VLIB_LOG_LEVEL_WARNING, pppoeclient_log_class,
+		      "access interface MTU too small for PPPoE on sw_if_index %u, rejecting PADS",
+		      c->sw_if_index);
+	    pppoeclient_parsed_tags_free (&parsed_tags);
+	    (void) send_pppoe_pkt (pem, c, PPPOE_PADT, c->session_id, 0 /* is_broadcast */);
+	    c->session_id = 0;
+	    pppoeclient_reset_request_offer (c);
+	    pppoeclient_update_latest_control_disposition (c,
+							   PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
+	    __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
+	    c->retry_count = 0;
+	    if (c->next_transmit <= now)
+	      c->next_transmit = now + PPPOECLIENT_UNEXPECTED_PKT_COOLDOWN;
+	    pppoeclient_tw_start (&c->discovery_timer_handle, PPPOE_TW_KIND_DISCOVERY,
+				  (u32) (c - pem->clients),
+				  clib_max (pem->tw.timer_interval, c->next_transmit - now));
+	    return PPPOECLIENT_ERROR_BAD_LENGTH;
+	  }
+
+	session_max_payload = (u16) clib_min ((u32) PPPOECLIENT_MTU_DEFAULT, carrier_max);
+	if (req_payload > PPPOECLIENT_MTU_DEFAULT &&
+	    c->negotiated_max_payload > PPPOECLIENT_MTU_DEFAULT && parsed_tags.has_max_payload &&
+	    parsed_tags.max_payload > PPPOECLIENT_MTU_DEFAULT)
+	  {
+	    u16 confirmed =
+	      clib_min (parsed_tags.max_payload, clib_min (c->negotiated_max_payload, req_payload));
+	    if (confirmed > PPPOECLIENT_MTU_DEFAULT)
+	      session_max_payload = confirmed;
+	  }
+	c->negotiated_max_payload =
+	  (session_max_payload > PPPOECLIENT_MTU_DEFAULT) ? session_max_payload : 0;
+      }
+      pppoeclient_parsed_tags_free (&parsed_tags);
+
       /* Build session_vlan and L2 template BEFORE publishing SESSION state
        * and inserting into session_table so workers never observe a zero MAC. */
       pppoeclient_learn_vlan_from_buffer (c, b);
       pppoeclient_update_tx_l2_template (c);
+
+      result.fields.client_index = c - pem->clients;
+      if (PREDICT_FALSE (pppoeclient_update_session_1 (&pem->session_table, c->sw_if_index,
+						       c->ac_mac_address, c->session_id,
+						       &result) != 0))
+	{
+	  (void) send_pppoe_pkt (pem, c, PPPOE_PADT, c->session_id, 0 /* is_broadcast */);
+	  c->session_id = 0;
+	  pppoeclient_reset_request_offer (c);
+	  pppoeclient_update_latest_control_disposition (c, PPPOECLIENT_CONTROL_DISPOSITION_ERROR);
+	  __atomic_store_n (&c->state, PPPOE_CLIENT_DISCOVERY, __ATOMIC_RELEASE);
+	  c->retry_count = 0;
+	  if (c->next_transmit <= now)
+	    c->next_transmit = now + PPPOECLIENT_UNEXPECTED_PKT_COOLDOWN;
+	  pppoeclient_tw_start (&c->discovery_timer_handle, PPPOE_TW_KIND_DISCOVERY,
+				(u32) (c - pem->clients),
+				clib_max (pem->tw.timer_interval, c->next_transmit - now));
+	  return PPPOECLIENT_ERROR_NO_SUCH_SESSION;
+	}
+
+      __atomic_store_n (&c->session_max_payload, session_max_payload, __ATOMIC_RELEASE);
+      {
+	u32 init_tx_mtu =
+	  (c->mtu > 0) ? clib_min ((u32) session_max_payload, c->mtu) : (u32) session_max_payload;
+	__atomic_store_n (&c->effective_tx_mtu, (u16) init_tx_mtu, __ATOMIC_RELEASE);
+      }
       c->session_start_time = now;
       c->discovery_start_time = 0;
       c->pending_disconnect_reason = PPPOECLIENT_DISCONNECT_NONE;
@@ -3233,12 +3562,10 @@ consume_pppoe_discovery_pkt (u32 bi, vlib_buffer_t *b, pppoe_header_t *pppoe)
       pppoeclient_tw_stop (&c->discovery_timer_handle);
       __atomic_store_n (&c->state, PPPOE_CLIENT_SESSION, __ATOMIC_RELEASE);
 
-      result.fields.client_index = c - pem->clients;
-      pppoeclient_update_session_1 (&pem->session_table, c->sw_if_index, c->ac_mac_address,
-				    c->session_id, &result);
-
       pppoeclient_save_session_to_file (c);
       pppoeclient_update_latest_control_disposition (c, PPPOECLIENT_CONTROL_DISPOSITION_ACCEPTED);
+      /* Apply session PPPoE payload cap (1492 default or RFC 4638) before LCP starts. */
+      pppox_set_max_payload (c->pppox_sw_if_index, session_max_payload);
       /* notify pppoe session up. */
       pppox_lower_up (c->pppox_sw_if_index);
       break;
@@ -4215,6 +4542,8 @@ pppoeclient_open_session (u32 client_index)
     }
   else if (c->state == PPPOE_CLIENT_REQUEST)
     pppoeclient_teardown_session (c, 1 /* send_padt */);
+  else
+    pppoeclient_reset_request_offer (c);
 
   pppoeclient_tw_stop (&c->discovery_timer_handle);
   c->state = PPPOE_CLIENT_DISCOVERY;
@@ -4462,6 +4791,13 @@ pppoeclient_add_del_internal (vnet_pppoeclient_add_del_args_t *a, u32 *pppox_sw_
 	  }
       }
 
+      if (pppoeclient_access_max_ppp_payload (vnm, c) < PPP_MIN_MRU)
+	{
+	  pppoeclient_client_free_resources (c);
+	  pool_put (pem->clients, c);
+	  return VNET_API_ERROR_INVALID_VALUE;
+	}
+
       /* Cache the Linux interface name while the NIC device is active. */
       (void) pppoeclient_get_linux_ifname (vnm, c->sw_if_index, c->linux_ifname,
 					   sizeof (c->linux_ifname), 0);
@@ -4542,12 +4878,48 @@ pppoeclient_add_del_internal (vnet_pppoeclient_add_del_args_t *a, u32 *pppox_sw_
 
       c->discovery_start_time = vlib_time_now (vm);
 
-      pppoeclient_update_1 (&pem->client_table, a->sw_if_index, a->host_uniq, &result);
+      if (pppoeclient_update_1 (&pem->client_table, a->sw_if_index, a->host_uniq, &result) != 0)
+	{
+	  *pppox_sw_if_index = ~0;
+	  pppox_free_interface (pppox_hw_if_index);
+	  pppoeclient_client_free_resources (c);
+	  pool_put (pem->clients, c);
+	  return VNET_API_ERROR_LIMIT_EXCEEDED;
+	}
+
       vec_validate_init_empty (pem->client_index_by_pppox_sw_if_index, *pppox_sw_if_index, ~0);
       pem->client_index_by_pppox_sw_if_index[*pppox_sw_if_index] = result.fields.client_index;
-      pppoeclient_dispatch_ref (pem, c->sup_sw_if_index);
+
+      {
+	int feat_rv = pppoeclient_dispatch_ref (pem, c->sup_sw_if_index);
+	if (feat_rv != 0)
+	  {
+	    pem->client_index_by_pppox_sw_if_index[*pppox_sw_if_index] = ~0;
+	    pppoeclient_delete_1 (&pem->client_table, a->sw_if_index, a->host_uniq);
+	    *pppox_sw_if_index = ~0;
+	    pppox_free_interface (pppox_hw_if_index);
+	    pppoeclient_client_free_resources (c);
+	    pool_put (pem->clients, c);
+	    return feat_rv;
+	  }
+      }
+
       pppoeclient_cache_l2_encap_len (pem, a->sw_if_index);
-      pppoeclient_sup_client_list_add (pem, c, result.fields.client_index);
+
+      {
+	int disp_rv = pppoeclient_sup_client_list_add (pem, c, result.fields.client_index);
+	if (disp_rv != 0)
+	  {
+	    pppoeclient_dispatch_unref (pem, c->sup_sw_if_index);
+	    pem->client_index_by_pppox_sw_if_index[*pppox_sw_if_index] = ~0;
+	    pppoeclient_delete_1 (&pem->client_table, a->sw_if_index, a->host_uniq);
+	    *pppox_sw_if_index = ~0;
+	    pppox_free_interface (pppox_hw_if_index);
+	    pppoeclient_client_free_resources (c);
+	    pool_put (pem->clients, c);
+	    return disp_rv;
+	  }
+      }
 
       /* Add the interface output node to pppoeclient_session_output_node if not already
        * present.  Physical interfaces are few, so once added the entry is never removed. */
@@ -4655,19 +5027,29 @@ pppoeclient_sw_interface_add_del (vnet_main_t *vnm, u32 sw_if_index, u32 is_add)
     }
 
   if (vec_len (victims) == 0)
-    return 0;
+    {
+      if (sw_if_index < vec_len (pem->dispatch_feature_enabled_by_sw_if_index))
+	pem->dispatch_feature_enabled_by_sw_if_index[sw_if_index] = 0;
+      return 0;
+    }
 
   /* If the physical port itself is being deleted, drop its dispatch
-   * refcount now: the per-client unref below must not try to reprogram a
-   * feature arc on an interface that is about to disappear. */
+   * refcount and enable state now: the per-client unref below must not try
+   * to reprogram a feature arc on an interface that is about to disappear. */
   if (sw_if_index < vec_len (pem->dispatch_refcount_by_sw_if_index))
     pem->dispatch_refcount_by_sw_if_index[sw_if_index] = 0;
+  if (sw_if_index < vec_len (pem->dispatch_feature_enabled_by_sw_if_index))
+    pem->dispatch_feature_enabled_by_sw_if_index[sw_if_index] = 0;
 
   for (i = 0; i < vec_len (victims); i++)
     {
-      pppoeclient_t *victim = pool_elt_at_index (pem->clients, victims[i]);
+      pppoeclient_t *victim;
       vnet_pppoeclient_add_del_args_t a;
       u32 pppox_sw_if_index = ~0;
+
+      if (pool_is_free_index (pem->clients, victims[i]))
+	continue;
+      victim = pool_elt_at_index (pem->clients, victims[i]);
 
       clib_memset (&a, 0, sizeof (a));
       a.is_add = 0;
@@ -5032,6 +5414,8 @@ pppoeclient_inject_auth_fail_command_fn (vlib_main_t *vm, unformat_input_t *inpu
    * step through the backoff ladder without waiting for the cooldown between
    * each injection. This is not the real path a BAS-driven auth failure takes. */
   c = pool_elt_at_index (pem->clients, client_index);
+  if (c->state == PPPOE_CLIENT_SESSION)
+    pppoeclient_lower_ppp (c);
   c->next_transmit = 0;
   pppoeclient_restart_session_with_reason (client_index, PPPOECLIENT_DISCONNECT_AUTH_FAIL);
   vlib_cli_output (vm, "PPPoE client %u restarted as auth-fail", client_index);
@@ -6621,6 +7005,7 @@ pppoeclient_exit (vlib_main_t *vm)
   vlib_packet_template_free (vm, &pem->packet_template);
   pool_free (pem->clients);
   vec_free (pem->dispatch_refcount_by_sw_if_index);
+  vec_free (pem->dispatch_feature_enabled_by_sw_if_index);
   vec_free (pem->l2_encap_len_by_sw_if_index);
   vec_free (pem->client_index_by_pppox_sw_if_index);
   if (pem->client_indices_by_sup_sw_if_index)

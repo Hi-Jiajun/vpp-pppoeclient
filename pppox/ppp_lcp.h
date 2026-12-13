@@ -33,7 +33,7 @@ struct ppp_ctx_s
   u32 vif_index;
   u32 pppoeclient_index;
   u32 sw_if_index;
-  u32 session_seq;
+  u64 session_seq;
   u32 *rng_seed;
   ppp_phase_t phase;
   u8 pending_disconnect_reason;
@@ -49,6 +49,7 @@ struct ppp_ctx_s
   struct
   {
     u16 configured_mru;
+    u16 max_payload;
     u16 want_mru;
     u16 got_mru;
     u16 peer_mru;
@@ -84,6 +85,8 @@ struct ppp_ctx_s
     u8 pap_tx_count;
     u8 pap_max_tx;
     u8 chap_flags;
+    u8 chap_state;
+    u8 chap_id;
     u32 auth_timer_handle;
     u8 auth_failed_reported;
   } auth;
@@ -94,6 +97,9 @@ struct ppp_ctx_s
     u32 want_addr;
     u32 got_addr;
     u32 peer_addr;
+    u32 installed_addr;
+    u32 installed_peer_addr;
+    u64 install_gen;
     u32 dns1;
     u32 dns2;
     u8 neg_addr;
@@ -103,6 +109,7 @@ struct ppp_ctx_s
     u8 neg_dns2;
     u8 default_route4;
     u8 use_peer_dns;
+    u8 installed_valid;
     u8 is_open;
   } ipcp;
 
@@ -112,9 +119,13 @@ struct ppp_ctx_s
     u8 want_iid[8];
     u8 got_iid[8];
     u8 peer_iid[8];
+    u8 installed_iid[8];
+    u8 installed_peer_iid[8];
+    u64 install_gen;
     u8 neg_iid;
     u8 iid_set;
     u8 default_route6;
+    u8 installed_valid;
     u8 is_open;
   } ipv6cp;
 

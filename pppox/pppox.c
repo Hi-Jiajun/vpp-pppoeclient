@@ -13,6 +13,8 @@
 #include <vlib/unix/unix.h>
 #include <vnet/ethernet/ethernet.h>
 #include <vnet/dpo/interface_tx_dpo.h>
+#include <vnet/ip/ip6_link.h>
+#include <vnet/ip/ip6_ll_table.h>
 #include <vnet/plugin/plugin.h>
 #include <vpp/app/version.h>
 #include <vppinfra/random.h>
@@ -23,7 +25,7 @@
 
 #define PPPOX_PPPOECLIENT_DISCONNECT_PPP_DEAD  4
 #define PPPOX_PPPOECLIENT_DISCONNECT_AUTH_FAIL 5
-#define PPPOX_IPV6CP_PREFIX_LEN		       64
+#define PPPOX_IPV6CP_LINK_LOCAL_PREFIX_LEN     128
 
 pppox_main_t pppox_main;
 
@@ -52,7 +54,8 @@ pppox_consume_auth_failed_flag (pppox_virtual_interface_t *t)
 }
 
 static void pppox_clear_allocated_runtime_state (pppox_virtual_interface_t *t);
-static_always_inline void pppox_main_thread_effect (void *callback, u8 *args, u32 arg_size);
+static_always_inline void pppox_main_thread_effect (void (*callback) (void *), u8 *args,
+						    u32 arg_size);
 
 static void
 pppox_disarm_all_timers (pppox_virtual_interface_t *t)
@@ -82,6 +85,7 @@ pppox_init_ppp_context (pppox_virtual_interface_t *t, u32 unit)
   t->ppp.hooks = &pppox_ppp_hooks;
 
   t->ppp.lcp.configured_mru = t->configured_mru;
+  t->ppp.lcp.max_payload = t->max_payload ? t->max_payload : PPP_PPPOE_DEF_MRU;
   t->ppp.ipcp.default_route4 = t->add_default_route4;
   t->ppp.ipcp.use_peer_dns = t->use_peer_dns;
   t->ppp.ipv6cp.default_route6 = t->add_default_route6;
@@ -113,16 +117,41 @@ pppox_get_virtual_interface_by_sw_if_index (pppox_main_t *pom, u32 sw_if_index, 
   return t;
 }
 
+static void
+pppox_copy_buffer_chain (vlib_main_t *vm, vlib_buffer_t *b, u8 *dst, u32 len)
+{
+  vlib_buffer_t *cur = b;
+  u32 off = 0;
+
+  while (cur && off < len)
+    {
+      u32 copy_len = clib_min ((u32) cur->current_length, len - off);
+      if (copy_len > 0)
+	{
+	  clib_memcpy_fast (dst + off, vlib_buffer_get_current (cur), copy_len);
+	  off += copy_len;
+	}
+      if (!(cur->flags & VLIB_BUFFER_NEXT_PRESENT))
+	break;
+      cur = vlib_get_buffer (vm, cur->next_buffer);
+    }
+}
+
 int
 consume_pppox_ctrl_pkt (u32 bi, vlib_buffer_t *b)
 {
   pppox_main_t *pom = &pppox_main;
+  vlib_main_t *vm = pom->vlib_main ? pom->vlib_main : vlib_get_main ();
   u32 sw_if_index = vnet_buffer (b)->sw_if_index[VLIB_RX];
   pppox_virtual_interface_t *t = 0;
+  u8 linear_stack[2 + PPP_MAX_CTRL_LEN];
+  u8 *linear_vec = 0;
   const u8 *p = 0;
   u16 protocol = 0;
+  u32 chain_len;
   u32 len;
   u32 unit;
+  int rv = 1;
 
   (void) bi;
   ASSERT (vlib_get_thread_index () == 0);
@@ -131,11 +160,30 @@ consume_pppox_ctrl_pkt (u32 bi, vlib_buffer_t *b)
   if (t == 0 || !t->pppoe_session_allocated || t->delete_pending)
     return 1;
 
-  len = clib_min ((u32) pppox_buffer (b)->len, (u32) b->current_length);
+  chain_len = vlib_buffer_length_in_chain (vm, b);
+  len = clib_min ((u32) pppox_buffer (b)->len, chain_len);
   if (len < 2)
     return 1;
 
-  p = vlib_buffer_get_current (b);
+  if (PREDICT_FALSE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) && len > b->current_length))
+    {
+      if (len <= sizeof (linear_stack))
+	{
+	  pppox_copy_buffer_chain (vm, b, linear_stack, len);
+	  p = linear_stack;
+	}
+      else
+	{
+	  vec_validate (linear_vec, len - 1);
+	  pppox_copy_buffer_chain (vm, b, linear_vec, len);
+	  p = linear_vec;
+	}
+    }
+  else
+    {
+      p = vlib_buffer_get_current (b);
+    }
+
   protocol = ppp_get_u16_be (p);
   p += 2;
   len -= 2;
@@ -143,36 +191,42 @@ consume_pppox_ctrl_pkt (u32 bi, vlib_buffer_t *b)
   if (protocol == PPP_PROTO_LCP)
     {
       ppp_fsm_input (&t->ppp.lcp_fsm, p, len);
-      return 0;
+      rv = 0;
+      goto out;
     }
 
   if (t->ppp.lcp_fsm.state != PPP_FSM_OPENED)
-    return 1;
+    goto out;
 
   if (protocol == PPP_PROTO_PAP || protocol == PPP_PROTO_CHAP)
     {
       ppp_auth_input (&t->ppp, protocol, p, len);
-      return 0;
+      rv = 0;
+      goto out;
     }
 
   if (t->ppp.phase < PPP_PHASE_NETWORK)
-    return 1;
+    goto out;
 
   if (protocol == PPP_PROTO_IPCP)
     {
       ppp_fsm_input (&t->ppp.ipcp_fsm, p, len);
-      return 0;
+      rv = 0;
+      goto out;
     }
 
   if (protocol == PPP_PROTO_IPV6CP)
     {
       ppp_fsm_input (&t->ppp.ipv6cp_fsm, p, len);
-      return 0;
+      rv = 0;
+      goto out;
     }
 
-  ppp_lcp_send_protrej (&t->ppp, protocol, p, len,
-			vlib_time_now (pom->vlib_main ? pom->vlib_main : vlib_get_main ()));
-  return 1;
+  ppp_lcp_send_protrej (&t->ppp, protocol, p, len, vlib_time_now (vm));
+
+out:
+  vec_free (linear_vec);
+  return rv;
 }
 
 static void
@@ -186,22 +240,33 @@ pppox_cleanup_virtual_interface (pppox_virtual_interface_t *t)
   t->auth_failed = 0;
 }
 
-static void
-pppox_apply_ipv4_address_and_peer_route (vlib_main_t *vm, u32 sw_if_index, u32 our_addr,
-					 u32 his_addr, u8 is_add)
+static int
+pppox_apply_ipv4_address (pppox_main_t *pom, u32 sw_if_index, u32 our_addr, u8 is_add)
 {
-  if (our_addr != 0)
-    {
-      ip4_address_t our_adr_ipv4 = {
-	.as_u32 = our_addr,
-      };
-      clib_error_t *err;
+  ip4_address_t our_adr_ipv4 = {
+    .as_u32 = our_addr,
+  };
+  clib_error_t *err;
 
-      err = ip4_add_del_interface_address (vm, sw_if_index, &our_adr_ipv4, 32, !is_add);
-      if (err)
-	clib_error_free (err);
+  if (our_addr == 0)
+    return 0;
+
+  err = ip4_add_del_interface_address (pom->vlib_main, sw_if_index, &our_adr_ipv4, 32, !is_add);
+  if (err)
+    {
+      vlib_log (VLIB_LOG_LEVEL_WARNING, pom->log_class,
+		"ip4_add_del_interface_address(is_add=%u) failed on sw_if_index %u: %U", is_add,
+		sw_if_index, format_clib_error, err);
+      clib_error_free (err);
+      return -1;
     }
 
+  return 0;
+}
+
+static void
+pppox_apply_ipv4_peer_route (u32 sw_if_index, u32 his_addr, u8 is_add)
+{
   if (his_addr != 0)
     {
       fib_prefix_t pfx = {
@@ -255,41 +320,61 @@ pppox_make_ipv6_link_local_address (ip6_address_t *addr, const u8 *ifaceid)
   clib_memcpy (&addr->as_u8[8], ifaceid, 8);
 }
 
-static void
-pppox_apply_ipv6_address_and_peer_route (vlib_main_t *vm, u32 sw_if_index,
-					 const ip6_address_t *our_ipv6,
-					 const ip6_address_t *his_ipv6, u8 is_add)
+static int
+pppox_apply_ipv6_peer_route (pppox_main_t *pom, pppox_virtual_interface_t *t,
+			     const ip6_address_t *his_ipv6, u8 is_add)
 {
-  if (!ip6_address_is_zero (our_ipv6))
-    {
-      clib_error_t *err;
+  if (ip6_address_is_zero (his_ipv6))
+    return 0;
 
-      err = ip6_add_del_interface_address (vm, sw_if_index, (ip6_address_t *) our_ipv6,
-					   PPPOX_IPV6CP_PREFIX_LEN, !is_add);
-      if (err)
-	clib_error_free (err);
+  fib_prefix_t peer_pfx = {
+    .fp_len = 128,
+    .fp_proto = FIB_PROTOCOL_IP6,
+    .fp_addr.ip6 = *his_ipv6,
+  };
+  ip46_address_t nh = {
+    .ip6 = *his_ipv6,
+  };
+
+  if (is_add)
+    {
+      u32 ll_fib_index;
+
+      if (!ip6_link_is_enabled (t->sw_if_index))
+	{
+	  vlib_log (VLIB_LOG_LEVEL_ERR, pom->log_class,
+		    "ip6 link not enabled on sw_if_index %u while adding peer LL route",
+		    t->sw_if_index);
+	  return -1;
+	}
+
+      ll_fib_index = ip6_ll_fib_get (t->sw_if_index);
+      if (ll_fib_index == ~0U)
+	{
+	  vlib_log (VLIB_LOG_LEVEL_ERR, pom->log_class,
+		    "ip6_ll_fib_get failed on sw_if_index %u while adding peer LL route",
+		    t->sw_if_index);
+	  return -1;
+	}
+
+      fib_table_lock (ll_fib_index, FIB_PROTOCOL_IP6, FIB_SOURCE_API);
+      fib_table_entry_path_add (ll_fib_index, &peer_pfx, FIB_SOURCE_API, FIB_ENTRY_FLAG_NONE,
+				DPO_PROTO_IP6, &nh, t->sw_if_index, ~0, 1, NULL,
+				FIB_ROUTE_PATH_FLAG_NONE);
+      t->ipv6_peer_ll_fib_index = ll_fib_index;
+      return 0;
     }
 
-  if (!ip6_address_is_zero (his_ipv6))
+  if (t->ipv6_peer_ll_fib_index != ~0U)
     {
-      fib_prefix_t peer_pfx = {
-	.fp_len = 128,
-	.fp_proto = FIB_PROTOCOL_IP6,
-	.fp_addr.ip6 = *his_ipv6,
-      };
-      ip46_address_t nh = {
-	.ip6 = *his_ipv6,
-      };
-      u32 fib_index = fib_table_get_index_for_sw_if_index (FIB_PROTOCOL_IP6, sw_if_index);
-
-      if (is_add)
-	fib_table_entry_path_add (fib_index, &peer_pfx, FIB_SOURCE_API, FIB_ENTRY_FLAG_NONE,
-				  DPO_PROTO_IP6, &nh, sw_if_index, ~0, 1, NULL,
-				  FIB_ROUTE_PATH_FLAG_NONE);
-      else
-	fib_table_entry_path_remove (fib_index, &peer_pfx, FIB_SOURCE_API, DPO_PROTO_IP6, &nh,
-				     sw_if_index, ~0, 1, FIB_ROUTE_PATH_FLAG_NONE);
+      u32 ll_fib_index = t->ipv6_peer_ll_fib_index;
+      t->ipv6_peer_ll_fib_index = ~0U;
+      fib_table_entry_path_remove (ll_fib_index, &peer_pfx, FIB_SOURCE_API, DPO_PROTO_IP6, &nh,
+				   t->sw_if_index, ~0, 1, FIB_ROUTE_PATH_FLAG_NONE);
+      fib_table_unlock (ll_fib_index, FIB_PROTOCOL_IP6, FIB_SOURCE_API);
     }
+
+  return 0;
 }
 
 static void
@@ -318,41 +403,120 @@ pppox_apply_ipv6_default_route (u32 sw_if_index, const ip6_address_t *gateway, u
 }
 
 static void
-pppox_clear_allocated_runtime_state (pppox_virtual_interface_t *t)
+pppox_uninstall_ipv4_state (pppox_main_t *pom, pppox_virtual_interface_t *t)
 {
-  pppox_main_t *pom = &pppox_main;
-  ip6_address_t zero_addr = { 0 };
-
   if (t->ipv4_default_route_installed)
     {
-      pppox_apply_ipv4_default_route (t->sw_if_index, t->his_addr, 0);
+      u32 gw = t->ipv4_default_gw ? t->ipv4_default_gw : t->his_addr;
+      pppox_apply_ipv4_default_route (t->sw_if_index, gw, 0);
       t->ipv4_default_route_installed = 0;
+      t->ipv4_default_gw = 0;
     }
 
-  if (t->ipv4_installed)
+  if (t->ipv4_peer_route_installed)
     {
-      pppox_apply_ipv4_address_and_peer_route (pom->vlib_main, t->sw_if_index, t->our_addr,
-					       t->his_addr, 0);
-      t->ipv4_installed = 0;
+      pppox_apply_ipv4_peer_route (t->sw_if_index, t->his_addr, 0);
+      t->ipv4_peer_route_installed = 0;
     }
+
+  if (t->ipv4_addr_installed)
+    {
+      (void) pppox_apply_ipv4_address (pom, t->sw_if_index, t->our_addr, 0);
+      t->ipv4_addr_installed = 0;
+    }
+
+  if (t->ipv4_dns_installed)
+    {
+      pppoeclient_set_peer_dns (t->sw_if_index, 0, 0);
+      t->ipv4_dns_installed = 0;
+    }
+
+  t->ipv4_installed = 0;
+  t->ipv4_install_gen = 0;
   t->our_addr = 0;
   t->his_addr = 0;
+  t->ppp.ipcp.installed_addr = 0;
+  t->ppp.ipcp.installed_peer_addr = 0;
+  t->ppp.ipcp.installed_valid = 0;
+}
+
+static void
+pppox_uninstall_ipv6_state (pppox_main_t *pom, pppox_virtual_interface_t *t)
+{
+  ip6_address_t zero_addr = { 0 };
+  u8 sw_valid =
+    (pom->vnet_main != 0 && vnet_get_sw_interface_or_null (pom->vnet_main, t->sw_if_index) != 0);
 
   if (t->default_route6_installed)
     {
-      pppox_apply_ipv6_default_route (t->sw_if_index, &t->his_ipv6, 0);
+      const ip6_address_t *gw =
+	!ip6_address_is_zero (&t->ipv6_default_gw) ? &t->ipv6_default_gw : &t->his_ipv6;
+      pppox_apply_ipv6_default_route (t->sw_if_index, gw, 0);
       t->default_route6_installed = 0;
+      ip6_address_set_zero (&t->ipv6_default_gw);
     }
 
-  if (t->ipv6_installed)
+  if (t->ipv6_peer_route_installed)
     {
-      pppox_apply_ipv6_address_and_peer_route (pom->vlib_main, t->sw_if_index, &t->our_ipv6,
-					       &t->his_ipv6, 0);
-      t->ipv6_installed = 0;
-      pppoeclient_set_ipv6_state (t->sw_if_index, &zero_addr, &zero_addr, 0);
+      (void) pppox_apply_ipv6_peer_route (pom, t, &t->his_ipv6, 0);
+      t->ipv6_peer_route_installed = 0;
     }
+
+  if (t->ipv6_link_enabled_by_plugin)
+    {
+      /* Always release the single ip6_link_enable() reference owned by this
+       * plugin.  If an external caller also holds a reference (e.g. a global
+       * IPv6 address plus a modified link-local C), VPP's refcount keeps the
+       * link and C alive until that external owner removes its own state. */
+      if (sw_valid && ip6_link_is_enabled (t->sw_if_index))
+	{
+	  int rv = ip6_link_disable (t->sw_if_index);
+	  if (rv != 0)
+	    vlib_log (VLIB_LOG_LEVEL_WARNING, pom->log_class,
+		      "ip6_link_disable failed on sw_if_index %u (rv=%d)", t->sw_if_index, rv);
+	}
+      t->ipv6_link_enabled_by_plugin = 0;
+    }
+  else if (t->ipv6_ll_installed && t->has_prev_ipv6_ll)
+    {
+      if (sw_valid && ip6_link_is_enabled (t->sw_if_index))
+	{
+	  const ip6_address_t *cur_ll = ip6_get_link_local_address (t->sw_if_index);
+	  /* Restore the pre-session external link-local only when the active
+	   * address is still the one installed by this plugin.  If an external
+	   * operator changed it to a new address C during the session, keep C. */
+	  if (cur_ll != 0 && ip6_address_is_equal (cur_ll, &t->our_ipv6))
+	    {
+	      int rv = ip6_link_set_local_address (t->sw_if_index, &t->prev_ipv6_ll);
+	      if (rv != 0)
+		vlib_log (VLIB_LOG_LEVEL_WARNING, pom->log_class,
+			  "ip6_link_set_local_address restore failed on sw_if_index %u (rv=%d)",
+			  t->sw_if_index, rv);
+	    }
+	}
+    }
+
+  t->ipv6_ll_installed = 0;
+  t->has_prev_ipv6_ll = 0;
+  ip6_address_set_zero (&t->prev_ipv6_ll);
+  t->ipv6_installed = 0;
+  t->ipv6_install_gen = 0;
+  t->ipv6_peer_ll_fib_index = ~0U;
   ip6_address_set_zero (&t->our_ipv6);
   ip6_address_set_zero (&t->his_ipv6);
+  t->ppp.ipv6cp.installed_valid = 0;
+  clib_memset (t->ppp.ipv6cp.installed_iid, 0, sizeof (t->ppp.ipv6cp.installed_iid));
+  clib_memset (t->ppp.ipv6cp.installed_peer_iid, 0, sizeof (t->ppp.ipv6cp.installed_peer_iid));
+  pppoeclient_set_ipv6_state (t->sw_if_index, &zero_addr, &zero_addr, 0);
+}
+
+static void
+pppox_clear_allocated_runtime_state (pppox_virtual_interface_t *t)
+{
+  pppox_main_t *pom = &pppox_main;
+
+  pppox_uninstall_ipv4_state (pom, t);
+  pppox_uninstall_ipv6_state (pom, t);
 }
 
 void
@@ -461,6 +625,7 @@ pppox_allocate_interface (u32 pppoeclient_index)
 
   pool_get_aligned (pom->virtual_interfaces, t, CLIB_CACHE_LINE_BYTES);
   clib_memset (t, 0, sizeof (*t));
+  t->ipv6_peer_ll_fib_index = ~0U;
 
   /* Initialize all timer handles to ~0U BEFORE invoking *_init()/tw_stop(). */
   t->ppp.lcp_fsm.timer_handle = ~0U;
@@ -575,6 +740,10 @@ pppox_free_interface (u32 hw_if_index)
   pppox_disarm_all_timers (t);
   t->auth_failed = 0;
 
+  /* Only release IPv6 link state owned by this plugin (tracked in
+   * ipv6_link_enabled_by_plugin / prev_ipv6_ll inside
+   * pppox_clear_allocated_runtime_state).  Never drop an external operator's
+   * ip6_link reference when hiding the interface for reuse. */
   pppox_clear_allocated_runtime_state (t);
   t->pppoe_session_allocated = 0;
 
@@ -746,9 +915,9 @@ pppox_lower_up (u32 sw_if_index)
 
   pppox_disarm_all_timers (t);
 
-  t->session_seq++;
-  if (t->session_seq == 0)
-    t->session_seq = 1;
+  if (++pom->next_session_seq == 0)
+    pom->next_session_seq = 1;
+  t->session_seq = pom->next_session_seq;
   t->pppoe_session_allocated = 1;
   t->delete_pending = 0;
   t->negotiated_l3_mtu = 0;
@@ -846,7 +1015,8 @@ typedef struct
   int unit;
   u32 sw_if_index;
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
+  u64 install_gen;
   int is_add;
   u32 gateway;
 } default_route_arg_t;
@@ -856,7 +1026,8 @@ typedef struct
   int unit;
   u32 sw_if_index;
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
+  u64 install_gen;
   int is_add;
   ip6_address_t gateway;
 } default_route6_arg_t;
@@ -866,13 +1037,13 @@ typedef struct
   int unit;
   u32 sw_if_index;
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
   u32 mtu;
 } mtu_arg_t;
 
-static void *default_route_callback (void *arg);
-static void *default_route6_callback (void *arg);
-static void *mtu_callback (void *arg);
+static void default_route_callback (void *arg);
+static void default_route6_callback (void *arg);
+static void mtu_callback (void *arg);
 
 int
 pppox_set_add_default_route4 (u32 sw_if_index, u8 enabled)
@@ -891,19 +1062,24 @@ pppox_set_add_default_route4 (u32 sw_if_index, u8 enabled)
   clib_memset (&a, 0, sizeof (a));
   t->add_default_route4 = want;
   t->ppp.ipcp.default_route4 = want;
-  if (t->ipv4_installed && t->his_addr != 0 && t->ipv4_default_route_installed != want)
+  if (t->ipv4_default_route_installed != want)
     {
-      a.unit = (int) unit;
-      a.sw_if_index = sw_if_index;
-      a.pppoeclient_index = t->pppoeclient_index;
-      a.session_seq = t->session_seq;
-      a.is_add = want;
-      a.gateway = t->his_addr;
-      apply_now = 1;
+      u32 gw = want ? t->his_addr : (t->ipv4_default_gw ? t->ipv4_default_gw : t->his_addr);
+      if ((!want || t->ipv4_peer_route_installed) && gw != 0)
+	{
+	  a.unit = (int) unit;
+	  a.sw_if_index = sw_if_index;
+	  a.pppoeclient_index = t->pppoeclient_index;
+	  a.session_seq = t->session_seq;
+	  a.install_gen = t->ipv4_install_gen;
+	  a.is_add = want;
+	  a.gateway = gw;
+	  apply_now = 1;
+	}
     }
 
   if (apply_now)
-    pppox_main_thread_effect ((void *) default_route_callback, (u8 *) &a, sizeof (a));
+    pppox_main_thread_effect (default_route_callback, (u8 *) &a, sizeof (a));
 
   return 0;
 }
@@ -925,20 +1101,26 @@ pppox_set_add_default_route6 (u32 sw_if_index, u8 enabled)
   clib_memset (&a, 0, sizeof (a));
   t->add_default_route6 = want;
   t->ppp.ipv6cp.default_route6 = want;
-  if (t->ipv6_installed && !ip6_address_is_zero (&t->his_ipv6) &&
-      t->default_route6_installed != want)
+  if (t->default_route6_installed != want)
     {
-      a.unit = (int) unit;
-      a.sw_if_index = sw_if_index;
-      a.pppoeclient_index = t->pppoeclient_index;
-      a.session_seq = t->session_seq;
-      a.is_add = want;
-      a.gateway = t->his_ipv6;
-      apply_now = 1;
+      const ip6_address_t *gw =
+	want ? &t->his_ipv6 :
+	       (!ip6_address_is_zero (&t->ipv6_default_gw) ? &t->ipv6_default_gw : &t->his_ipv6);
+      if ((!want || t->ipv6_peer_route_installed) && !ip6_address_is_zero (gw))
+	{
+	  a.unit = (int) unit;
+	  a.sw_if_index = sw_if_index;
+	  a.pppoeclient_index = t->pppoeclient_index;
+	  a.session_seq = t->session_seq;
+	  a.install_gen = t->ipv6_install_gen;
+	  a.is_add = want;
+	  a.gateway = *gw;
+	  apply_now = 1;
+	}
     }
 
   if (apply_now)
-    pppox_main_thread_effect ((void *) default_route6_callback, (u8 *) &a, sizeof (a));
+    pppox_main_thread_effect (default_route6_callback, (u8 *) &a, sizeof (a));
 
   return 0;
 }
@@ -1013,6 +1195,8 @@ pppox_set_configured_mtu (u32 sw_if_index, u32 mtu)
   t->configured_mtu = mtu;
   if (t->negotiated_l3_mtu > 0)
     {
+      u32 effective_mtu = (mtu > 0) ? clib_min (t->negotiated_l3_mtu, mtu) : t->negotiated_l3_mtu;
+      pppoeclient_set_effective_tx_mtu (sw_if_index, effective_mtu);
       a.unit = (int) unit;
       a.sw_if_index = sw_if_index;
       a.pppoeclient_index = t->pppoeclient_index;
@@ -1022,7 +1206,26 @@ pppox_set_configured_mtu (u32 sw_if_index, u32 mtu)
     }
 
   if (apply_now)
-    pppox_main_thread_effect ((void *) mtu_callback, (u8 *) &a, sizeof (a));
+    pppox_main_thread_effect (mtu_callback, (u8 *) &a, sizeof (a));
+  else
+    pppoeclient_set_effective_tx_mtu (sw_if_index, 0);
+
+  return 0;
+}
+
+int
+pppox_set_max_payload (u32 sw_if_index, u16 max_payload)
+{
+  pppox_main_t *pom = &pppox_main;
+  pppox_virtual_interface_t *t;
+  u32 unit;
+
+  t = pppox_get_virtual_interface_by_sw_if_index (pom, sw_if_index, &unit);
+  if (t == 0)
+    return VNET_API_ERROR_INVALID_INTERFACE;
+
+  t->max_payload = max_payload;
+  t->ppp.lcp.max_payload = max_payload ? max_payload : PPP_PPPOE_DEF_MRU;
 
   return 0;
 }
@@ -1058,9 +1261,12 @@ pppox_get_ppp_debug_runtime (u32 sw_if_index, pppox_ppp_debug_runtime_t *rt)
   rt->negotiated_dns2 = t->ppp.ipcp.neg_dns2 ? t->ppp.ipcp.dns2 : 0;
   if (t->ppp.lcp_fsm.state == PPP_FSM_OPENED)
     {
-      rt->negotiated_mtu = t->ppp.lcp.peer_mru_neg ? t->ppp.lcp.peer_mru : PPP_DEF_MRU;
-      rt->negotiated_mru =
-	t->ppp.lcp.got_mru_neg ? clib_max (t->ppp.lcp.want_mru, t->ppp.lcp.got_mru) : PPP_DEF_MRU;
+      u32 carrier_cap = t->ppp.lcp.max_payload ? t->ppp.lcp.max_payload : PPP_PPPOE_DEF_MRU;
+      u32 peer_mru = t->ppp.lcp.peer_mru_neg ? t->ppp.lcp.peer_mru : PPP_DEF_MRU;
+      u32 local_mru = t->ppp.lcp.got_mru_neg ? t->ppp.lcp.got_mru : PPP_DEF_MRU;
+
+      rt->negotiated_mtu = clib_min (peer_mru, carrier_cap);
+      rt->negotiated_mru = clib_min (local_mru, carrier_cap);
     }
 
   return 1;
@@ -1191,65 +1397,79 @@ typedef struct
   int unit;
   u32 sw_if_index;
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
+  u64 install_gen;
   int is_add;
   u32 our_adr;
   u32 his_adr;
   u32 net_mask;
+  u8 set_dns;
+  u32 dns1;
+  u32 dns2;
 } ifaddr_arg_t;
 
-static void *
+static void
 ifaddr_callback (void *arg)
 {
   pppox_main_t *pom = &pppox_main;
   pppox_virtual_interface_t *t;
-  ifaddr_arg_t *a = arg;
+  ifaddr_arg_t a;
 
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
+  clib_memcpy (&a, arg, sizeof (a));
+
+  t = pppox_match_callback_session (pom, a.unit, a.sw_if_index, a.pppoeclient_index);
   if (t == 0)
-    return 0;
+    return;
 
-  if (a->is_add)
+  if (a.is_add)
     {
-      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a->session_seq)
-	return 0;
+      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a.session_seq)
+	return;
 
-      if (t->ipv4_installed)
+      if (t->ipv4_installed || t->ipv4_default_route_installed || t->ipv4_dns_installed)
+	pppox_uninstall_ipv4_state (pom, t);
+
+      if (a.our_adr != 0)
 	{
-	  pppox_apply_ipv4_address_and_peer_route (pom->vlib_main, t->sw_if_index, t->our_addr,
-						   t->his_addr, 0);
-	  t->ipv4_installed = 0;
+	  if (pppox_apply_ipv4_address (pom, t->sw_if_index, a.our_adr, 1) != 0)
+	    return;
+	  t->our_addr = a.our_adr;
+	  t->ipv4_addr_installed = 1;
 	}
 
-      t->our_addr = a->our_adr;
-      t->his_addr = a->his_adr;
-      pppox_apply_ipv4_address_and_peer_route (pom->vlib_main, t->sw_if_index, t->our_addr,
-					       t->his_addr, 1);
-      t->ipv4_installed = (t->our_addr != 0 || t->his_addr != 0);
+      if (a.his_adr != 0)
+	{
+	  pppox_apply_ipv4_peer_route (t->sw_if_index, a.his_adr, 1);
+	  t->his_addr = a.his_adr;
+	  t->ipv4_peer_route_installed = 1;
+	}
+
+      t->ipv4_installed = (t->ipv4_addr_installed || t->ipv4_peer_route_installed);
+      if (t->ipv4_installed)
+	{
+	  t->ipv4_install_gen = a.install_gen;
+	  t->ppp.ipcp.installed_addr = t->ipv4_addr_installed ? t->our_addr : 0;
+	  t->ppp.ipcp.installed_peer_addr = t->ipv4_peer_route_installed ? t->his_addr : 0;
+	  t->ppp.ipcp.installed_valid = 1;
+	  if (t->add_default_route4 && t->ipv4_peer_route_installed && t->his_addr != 0)
+	    {
+	      pppox_apply_ipv4_default_route (t->sw_if_index, t->his_addr, 1);
+	      t->ipv4_default_gw = t->his_addr;
+	      t->ipv4_default_route_installed = 1;
+	    }
+	  if (a.set_dns)
+	    {
+	      pppoeclient_set_peer_dns (t->sw_if_index, a.dns1, a.dns2);
+	      t->ipv4_dns_installed = 1;
+	    }
+	}
     }
   else
     {
-      u32 del_our = a->our_adr ? a->our_adr : t->our_addr;
-      u32 del_his = a->his_adr ? a->his_adr : t->his_addr;
-
-      if (t->ipv4_default_route_installed)
-	{
-	  pppox_apply_ipv4_default_route (a->sw_if_index, t->his_addr ? t->his_addr : del_his, 0);
-	  t->ipv4_default_route_installed = 0;
-	}
-
-      if (t->ipv4_installed)
-	{
-	  pppox_apply_ipv4_address_and_peer_route (pom->vlib_main, a->sw_if_index, del_our, del_his,
-						   0);
-	  t->ipv4_installed = 0;
-	}
-
-      t->our_addr = 0;
-      t->his_addr = 0;
+      if (a.install_gen == 0 || t->ipv4_install_gen != a.install_gen)
+	return;
+      pppox_uninstall_ipv4_state (pom, t);
     }
-
-  return 0;
 }
 
 typedef struct
@@ -1257,111 +1477,146 @@ typedef struct
   int unit;
   u32 sw_if_index;
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
+  u64 install_gen;
   int is_add;
   ip6_address_t our_ipv6;
   ip6_address_t his_ipv6;
 } if6addr_arg_t;
 
-static void *
+static void
 if6addr_callback (void *arg)
 {
   pppox_main_t *pom = &pppox_main;
   pppox_virtual_interface_t *t;
-  if6addr_arg_t *a = arg;
+  if6addr_arg_t a;
   ip6_address_t zero_addr = { 0 };
 
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
-  if (t == 0)
-    return 0;
+  clib_memcpy (&a, arg, sizeof (a));
 
-  if (a->is_add)
+  t = pppox_match_callback_session (pom, a.unit, a.sw_if_index, a.pppoeclient_index);
+  if (t == 0)
+    return;
+
+  if (a.is_add)
     {
-      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a->session_seq)
-	return 0;
+      u8 was_enabled;
+
+      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a.session_seq)
+	return;
 
       if (t->default_route6_installed)
 	{
-	  pppox_apply_ipv6_default_route (t->sw_if_index, &t->his_ipv6, 0);
+	  const ip6_address_t *old_gw =
+	    !ip6_address_is_zero (&t->ipv6_default_gw) ? &t->ipv6_default_gw : &t->his_ipv6;
+	  pppox_apply_ipv6_default_route (t->sw_if_index, old_gw, 0);
 	  t->default_route6_installed = 0;
+	  ip6_address_set_zero (&t->ipv6_default_gw);
 	}
+      if (t->ipv6_peer_route_installed)
+	{
+	  (void) pppox_apply_ipv6_peer_route (pom, t, &t->his_ipv6, 0);
+	  t->ipv6_peer_route_installed = 0;
+	  ip6_address_set_zero (&t->his_ipv6);
+	}
+
+      if (ip6_address_is_zero (&a.our_ipv6))
+	{
+	  pppox_uninstall_ipv6_state (pom, t);
+	  return;
+	}
+
+      was_enabled = ip6_link_is_enabled (t->sw_if_index);
+      if (!was_enabled)
+	{
+	  /* IPv6 is currently disabled (either never enabled or externally
+	   * disabled mid-session); discard any stale external snapshot and
+	   * prior plugin lock tracking. */
+	  t->ipv6_link_enabled_by_plugin = 0;
+	  t->has_prev_ipv6_ll = 0;
+	  ip6_address_set_zero (&t->prev_ipv6_ll);
+	}
+      else if (!t->ipv6_ll_installed && !t->ipv6_link_enabled_by_plugin)
+	{
+	  const ip6_address_t *prev = ip6_get_link_local_address (t->sw_if_index);
+	  if (prev != 0 && !ip6_address_is_zero (prev))
+	    {
+	      t->prev_ipv6_ll = *prev;
+	      t->has_prev_ipv6_ll = 1;
+	    }
+	}
+      else if (t->ipv6_ll_installed && !t->ipv6_link_enabled_by_plugin)
+	{
+	  /* On IPv6CP renegotiation over an externally-owned ip6_link, refresh
+	   * the restore snapshot if an operator changed link-local to C.
+	   * Never clear ipv6_link_enabled_by_plugin when the plugin holds an
+	   * ip6_link_enable() refcount, or that reference would leak. */
+	  const ip6_address_t *cur_ll = ip6_get_link_local_address (t->sw_if_index);
+	  if (cur_ll != 0 && !ip6_address_is_zero (cur_ll) &&
+	      !ip6_address_is_equal (cur_ll, &t->our_ipv6))
+	    {
+	      t->prev_ipv6_ll = *cur_ll;
+	      t->has_prev_ipv6_ll = 1;
+	    }
+	}
+
+      {
+	int rv = ip6_link_set_local_address (t->sw_if_index, &a.our_ipv6);
+	if (rv != 0)
+	  {
+	    vlib_log (VLIB_LOG_LEVEL_ERR, pom->log_class,
+		      "ip6_link_set_local_address failed on sw_if_index %u (rv=%d)", t->sw_if_index,
+		      rv);
+	    pppox_uninstall_ipv6_state (pom, t);
+	    return;
+	  }
+	t->our_ipv6 = a.our_ipv6;
+	t->ipv6_ll_installed = 1;
+	if (!was_enabled)
+	  t->ipv6_link_enabled_by_plugin = 1;
+      }
+
+      if (!ip6_address_is_zero (&a.his_ipv6))
+	{
+	  if (pppox_apply_ipv6_peer_route (pom, t, &a.his_ipv6, 1) != 0)
+	    {
+	      pppox_uninstall_ipv6_state (pom, t);
+	      return;
+	    }
+	  t->his_ipv6 = a.his_ipv6;
+	  t->ipv6_peer_route_installed = 1;
+	}
+
+      t->ipv6_installed = (t->ipv6_ll_installed || t->ipv6_peer_route_installed);
       if (t->ipv6_installed)
 	{
-	  pppox_apply_ipv6_address_and_peer_route (pom->vlib_main, t->sw_if_index, &t->our_ipv6,
-						   &t->his_ipv6, 0);
-	  t->ipv6_installed = 0;
+	  t->ipv6_install_gen = a.install_gen;
+	  clib_memcpy (t->ppp.ipv6cp.installed_iid, &t->our_ipv6.as_u8[8], 8);
+	  if (t->ipv6_peer_route_installed)
+	    clib_memcpy (t->ppp.ipv6cp.installed_peer_iid, &t->his_ipv6.as_u8[8], 8);
+	  else
+	    clib_memset (t->ppp.ipv6cp.installed_peer_iid, 0, 8);
+	  t->ppp.ipv6cp.installed_valid = 1;
 	}
 
-      t->our_ipv6 = a->our_ipv6;
-      t->his_ipv6 = a->his_ipv6;
-      pppox_apply_ipv6_address_and_peer_route (pom->vlib_main, t->sw_if_index, &t->our_ipv6,
-					       &t->his_ipv6, 1);
-      t->ipv6_installed =
-	(!ip6_address_is_zero (&t->our_ipv6) || !ip6_address_is_zero (&t->his_ipv6));
-
-      if (t->add_default_route6 && !ip6_address_is_zero (&t->his_ipv6))
+      if (t->add_default_route6 && t->ipv6_peer_route_installed &&
+	  !ip6_address_is_zero (&t->his_ipv6))
 	{
 	  pppox_apply_ipv6_default_route (t->sw_if_index, &t->his_ipv6, 1);
+	  t->ipv6_default_gw = t->his_ipv6;
 	  t->default_route6_installed = 1;
 	}
 
-      pppoeclient_set_ipv6_state (t->sw_if_index, &a->our_ipv6, &a->his_ipv6,
-				  PPPOX_IPV6CP_PREFIX_LEN);
+      pppoeclient_set_ipv6_state (t->sw_if_index, t->ipv6_ll_installed ? &t->our_ipv6 : &zero_addr,
+				  t->ipv6_peer_route_installed ? &t->his_ipv6 : &zero_addr,
+				  t->ipv6_installed ? PPPOX_IPV6CP_LINK_LOCAL_PREFIX_LEN : 0);
     }
   else
     {
-      ip6_address_t del_our = !ip6_address_is_zero (&a->our_ipv6) ? a->our_ipv6 : t->our_ipv6;
-      ip6_address_t del_his = !ip6_address_is_zero (&a->his_ipv6) ? a->his_ipv6 : t->his_ipv6;
-
-      if (t->default_route6_installed)
-	{
-	  pppox_apply_ipv6_default_route (a->sw_if_index, &del_his, 0);
-	  t->default_route6_installed = 0;
-	}
-
-      if (t->ipv6_installed)
-	{
-	  pppox_apply_ipv6_address_and_peer_route (pom->vlib_main, a->sw_if_index, &del_our,
-						   &del_his, 0);
-	  t->ipv6_installed = 0;
-	}
-
-      ip6_address_set_zero (&t->our_ipv6);
-      ip6_address_set_zero (&t->his_ipv6);
-      pppoeclient_set_ipv6_state (a->sw_if_index, &zero_addr, &zero_addr, 0);
+      if (a.install_gen == 0 || t->ipv6_install_gen != a.install_gen)
+	return;
+      pppox_uninstall_ipv6_state (pom, t);
     }
-
-  return 0;
-}
-
-typedef struct
-{
-  int unit;
-  u32 sw_if_index;
-  u32 pppoeclient_index;
-  u32 session_seq;
-  u32 dns1;
-  u32 dns2;
-} dns_arg_t;
-
-static void *
-dns_callback (void *arg)
-{
-  pppox_main_t *pom = &pppox_main;
-  pppox_virtual_interface_t *t;
-  dns_arg_t *a = arg;
-
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
-  if (t == 0 || t->delete_pending)
-    return 0;
-
-  if ((a->dns1 != 0 || a->dns2 != 0) &&
-      (!t->pppoe_session_allocated || t->session_seq != a->session_seq))
-    return 0;
-
-  pppoeclient_set_peer_dns (t->sw_if_index, a->dns1, a->dns2);
-
-  return 0;
 }
 
 /* Execute a main-thread effect callback safely across single-core and
@@ -1369,113 +1624,145 @@ dns_callback (void *arg)
  * workers exist or the worker barrier is already held; otherwise enqueue an
  * asynchronous main-thread RPC via vlib_force_rpc_call_main_thread(). */
 static_always_inline void
-pppox_main_thread_effect (void *callback, u8 *args, u32 arg_size)
+pppox_main_thread_effect (void (*callback) (void *), u8 *args, u32 arg_size)
 {
   if (vlib_get_thread_index () == 0 &&
       (vlib_num_workers () == 0 || vlib_worker_thread_barrier_held ()))
     {
-      ((void (*) (void *)) callback) (args);
+      callback (args);
       return;
     }
-  vlib_force_rpc_call_main_thread (callback, args, arg_size);
+  vlib_force_rpc_call_main_thread ((void *) callback, args, arg_size);
 }
 
-static void *
+static void
 mtu_callback (void *arg)
 {
   pppox_main_t *pom = &pppox_main;
   pppox_virtual_interface_t *t;
-  mtu_arg_t *a = arg;
+  mtu_arg_t a;
   u32 effective_mtu;
 
-  if (a->mtu == 0)
-    return 0;
+  clib_memcpy (&a, arg, sizeof (a));
 
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
-  if (t == 0 || t->delete_pending || !t->pppoe_session_allocated ||
-      t->session_seq != a->session_seq)
-    return 0;
+  if (a.mtu == 0)
+    return;
 
-  t->negotiated_l3_mtu = a->mtu;
-  effective_mtu = (t->configured_mtu > 0) ? clib_min (a->mtu, t->configured_mtu) : a->mtu;
+  t = pppox_match_callback_session (pom, a.unit, a.sw_if_index, a.pppoeclient_index);
+  if (t == 0 || t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a.session_seq)
+    return;
+
+  t->negotiated_l3_mtu = a.mtu;
+  effective_mtu = (t->configured_mtu > 0) ? clib_min (a.mtu, t->configured_mtu) : a.mtu;
   vnet_sw_interface_set_mtu (pom->vnet_main, t->sw_if_index, effective_mtu);
-  return 0;
+  pppoeclient_set_effective_tx_mtu (t->sw_if_index, effective_mtu);
 }
 
-static void *
+static void
 default_route_callback (void *arg)
 {
   pppox_main_t *pom = &pppox_main;
   pppox_virtual_interface_t *t;
-  default_route_arg_t *a = arg;
+  default_route_arg_t a;
 
-  if (a->gateway == 0)
-    return 0;
+  clib_memcpy (&a, arg, sizeof (a));
 
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
+  if (a.gateway == 0)
+    return;
+
+  t = pppox_match_callback_session (pom, a.unit, a.sw_if_index, a.pppoeclient_index);
   if (t == 0)
-    return 0;
+    return;
 
-  if (a->is_add)
+  if (a.is_add)
     {
-      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a->session_seq ||
-	  !t->add_default_route4)
-	return 0;
+      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a.session_seq ||
+	  !t->add_default_route4 || !t->ipv4_peer_route_installed ||
+	  (a.install_gen != 0 && t->ipv4_install_gen != a.install_gen))
+	return;
+
+      if (t->ipv4_default_route_installed && t->ipv4_default_gw != a.gateway)
+	{
+	  pppox_apply_ipv4_default_route (t->sw_if_index, t->ipv4_default_gw, 0);
+	  t->ipv4_default_route_installed = 0;
+	  t->ipv4_default_gw = 0;
+	}
 
       if (!t->ipv4_default_route_installed)
 	{
-	  pppox_apply_ipv4_default_route (t->sw_if_index, a->gateway, 1);
+	  pppox_apply_ipv4_default_route (t->sw_if_index, a.gateway, 1);
+	  t->ipv4_default_gw = a.gateway;
 	  t->ipv4_default_route_installed = 1;
 	}
     }
   else
     {
+      if (t->session_seq != a.session_seq ||
+	  (a.install_gen != 0 && t->ipv4_install_gen != a.install_gen))
+	return;
+
       if (t->ipv4_default_route_installed)
 	{
-	  pppox_apply_ipv4_default_route (a->sw_if_index, a->gateway, 0);
+	  u32 del_gw = t->ipv4_default_gw ? t->ipv4_default_gw : a.gateway;
+	  pppox_apply_ipv4_default_route (t->sw_if_index, del_gw, 0);
 	  t->ipv4_default_route_installed = 0;
+	  t->ipv4_default_gw = 0;
 	}
     }
-
-  return 0;
 }
 
-static void *
+static void
 default_route6_callback (void *arg)
 {
   pppox_main_t *pom = &pppox_main;
   pppox_virtual_interface_t *t;
-  default_route6_arg_t *a = arg;
+  default_route6_arg_t a;
 
-  if (ip6_address_is_zero (&a->gateway))
-    return 0;
+  clib_memcpy (&a, arg, sizeof (a));
 
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
+  if (ip6_address_is_zero (&a.gateway))
+    return;
+
+  t = pppox_match_callback_session (pom, a.unit, a.sw_if_index, a.pppoeclient_index);
   if (t == 0)
-    return 0;
+    return;
 
-  if (a->is_add)
+  if (a.is_add)
     {
-      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a->session_seq ||
-	  !t->add_default_route6)
-	return 0;
+      if (t->delete_pending || !t->pppoe_session_allocated || t->session_seq != a.session_seq ||
+	  !t->add_default_route6 || !t->ipv6_peer_route_installed ||
+	  (a.install_gen != 0 && t->ipv6_install_gen != a.install_gen))
+	return;
+
+      if (t->default_route6_installed && !ip6_address_is_equal (&t->ipv6_default_gw, &a.gateway))
+	{
+	  pppox_apply_ipv6_default_route (t->sw_if_index, &t->ipv6_default_gw, 0);
+	  t->default_route6_installed = 0;
+	  ip6_address_set_zero (&t->ipv6_default_gw);
+	}
 
       if (!t->default_route6_installed)
 	{
-	  pppox_apply_ipv6_default_route (t->sw_if_index, &a->gateway, 1);
+	  pppox_apply_ipv6_default_route (t->sw_if_index, &a.gateway, 1);
+	  t->ipv6_default_gw = a.gateway;
 	  t->default_route6_installed = 1;
 	}
     }
   else
     {
+      if (t->session_seq != a.session_seq ||
+	  (a.install_gen != 0 && t->ipv6_install_gen != a.install_gen))
+	return;
+
       if (t->default_route6_installed)
 	{
-	  pppox_apply_ipv6_default_route (a->sw_if_index, &a->gateway, 0);
+	  const ip6_address_t *del_gw =
+	    !ip6_address_is_zero (&t->ipv6_default_gw) ? &t->ipv6_default_gw : &a.gateway;
+	  pppox_apply_ipv6_default_route (t->sw_if_index, del_gw, 0);
 	  t->default_route6_installed = 0;
+	  ip6_address_set_zero (&t->ipv6_default_gw);
 	}
     }
-
-  return 0;
 }
 
 typedef struct
@@ -1483,34 +1770,37 @@ typedef struct
   int unit;
   u32 sw_if_index;
   u32 pppoeclient_index;
-  u32 session_seq;
+  u64 session_seq;
   u8 disconnect_reason;
 } cleanup_arg_t;
 
-static void *
+static void
 cleanup_callback (void *arg)
 {
   pppox_main_t *pom = &pppox_main;
-  cleanup_arg_t *a = arg;
+  cleanup_arg_t a;
   pppox_virtual_interface_t *t;
   u32 client_index;
   u8 delete_pending;
 
-  t = pppox_match_callback_session (pom, a->unit, a->sw_if_index, a->pppoeclient_index);
-  if (t == 0 || t->session_seq != a->session_seq)
-    return 0;
+  clib_memcpy (&a, arg, sizeof (a));
+
+  t = pppox_match_callback_session (pom, a.unit, a.sw_if_index, a.pppoeclient_index);
+  if (t == 0 || t->session_seq != a.session_seq)
+    return;
 
   client_index = t->pppoeclient_index;
   delete_pending = t->delete_pending;
   t->pppoe_session_allocated = 0;
   t->negotiated_l3_mtu = 0;
+  pppoeclient_set_effective_tx_mtu (t->sw_if_index, 0);
 
   if (client_index == ~0 || pom->is_shutting_down)
-    return 0;
+    return;
 
   if (!delete_pending)
     {
-      u8 reason = a->disconnect_reason;
+      u8 reason = a.disconnect_reason;
 
       if (reason == PPPOX_PPPOECLIENT_DISCONNECT_AUTH_FAIL)
 	(void) pppox_consume_auth_failed_flag (t);
@@ -1520,8 +1810,6 @@ cleanup_callback (void *arg)
 
       pppoeclient_restart_session_with_reason (client_index, reason);
     }
-
-  return 0;
 }
 
 static void
@@ -1529,9 +1817,17 @@ pppox_ppp_on_mtu_change (ppp_ctx_t *ctx, u32 l3_mtu)
 {
   pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (&pppox_main, ctx->vif_index);
   mtu_arg_t a;
+  u32 effective_mtu;
 
   if (t == 0 || l3_mtu == 0)
     return;
+
+  /* Publish negotiated TX MTU atomically right away (before auth/NCP start
+   * emits its first control packet) even under multi-worker builds where
+   * vnet_sw_interface_set_mtu() runs via async main-thread RPC. */
+  effective_mtu = (t->configured_mtu > 0) ? clib_min (l3_mtu, t->configured_mtu) : l3_mtu;
+  t->negotiated_l3_mtu = l3_mtu;
+  pppoeclient_set_effective_tx_mtu (t->sw_if_index, effective_mtu);
 
   clib_memset (&a, 0, sizeof (a));
   a.unit = (int) ctx->vif_index;
@@ -1539,7 +1835,7 @@ pppox_ppp_on_mtu_change (ppp_ctx_t *ctx, u32 l3_mtu)
   a.pppoeclient_index = t->pppoeclient_index;
   a.session_seq = t->session_seq;
   a.mtu = l3_mtu;
-  pppox_main_thread_effect ((void *) mtu_callback, (u8 *) &a, sizeof (a));
+  pppox_main_thread_effect (mtu_callback, (u8 *) &a, sizeof (a));
 }
 
 static void
@@ -1596,124 +1892,109 @@ pppox_ppp_on_network_stop (ppp_ctx_t *ctx)
 static void
 pppox_ppp_on_ipcp_up (ppp_ctx_t *ctx)
 {
-  pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (&pppox_main, ctx->vif_index);
+  pppox_main_t *pom = &pppox_main;
+  pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (pom, ctx->vif_index);
   ifaddr_arg_t ifa;
+  u32 our_addr;
+  u32 peer_addr;
+  u64 gen;
 
   if (t == 0)
     return;
+
+  our_addr = (ctx->ipcp.neg_addr && ctx->ipcp.got_addr != 0) ? ctx->ipcp.got_addr : 0;
+  peer_addr = ctx->ipcp.peer_addr;
+
+  if (++pom->next_install_gen == 0)
+    pom->next_install_gen = 1;
+  gen = pom->next_install_gen;
+  ctx->ipcp.install_gen = gen;
 
   clib_memset (&ifa, 0, sizeof (ifa));
   ifa.unit = (int) ctx->vif_index;
   ifa.sw_if_index = t->sw_if_index;
   ifa.pppoeclient_index = t->pppoeclient_index;
   ifa.session_seq = t->session_seq;
+  ifa.install_gen = gen;
   ifa.is_add = 1;
-  ifa.our_adr = ctx->ipcp.got_addr;
-  ifa.his_adr = ctx->ipcp.peer_addr;
+  ifa.our_adr = our_addr;
+  ifa.his_adr = peer_addr;
   ifa.net_mask = 32;
-  pppox_main_thread_effect ((void *) ifaddr_callback, (u8 *) &ifa, sizeof (ifa));
-
-  if (t->add_default_route4 && ctx->ipcp.peer_addr != 0)
-    {
-      default_route_arg_t dr;
-
-      clib_memset (&dr, 0, sizeof (dr));
-      dr.unit = (int) ctx->vif_index;
-      dr.sw_if_index = t->sw_if_index;
-      dr.pppoeclient_index = t->pppoeclient_index;
-      dr.session_seq = t->session_seq;
-      dr.is_add = 1;
-      dr.gateway = ctx->ipcp.peer_addr;
-      pppox_main_thread_effect ((void *) default_route_callback, (u8 *) &dr, sizeof (dr));
-    }
-
   if (t->use_peer_dns)
     {
-      dns_arg_t dns;
-
-      clib_memset (&dns, 0, sizeof (dns));
-      dns.unit = (int) ctx->vif_index;
-      dns.sw_if_index = t->sw_if_index;
-      dns.pppoeclient_index = t->pppoeclient_index;
-      dns.session_seq = t->session_seq;
-      dns.dns1 = ctx->ipcp.neg_dns1 ? ctx->ipcp.dns1 : 0;
-      dns.dns2 = ctx->ipcp.neg_dns2 ? ctx->ipcp.dns2 : 0;
-      pppox_main_thread_effect ((void *) dns_callback, (u8 *) &dns, sizeof (dns));
+      ifa.set_dns = 1;
+      ifa.dns1 = ctx->ipcp.neg_dns1 ? ctx->ipcp.dns1 : 0;
+      ifa.dns2 = ctx->ipcp.neg_dns2 ? ctx->ipcp.dns2 : 0;
     }
+  pppox_main_thread_effect (ifaddr_callback, (u8 *) &ifa, sizeof (ifa));
 }
 
 static void
 pppox_ppp_on_ipcp_down (ppp_ctx_t *ctx)
 {
   pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (&pppox_main, ctx->vif_index);
-  u32 gw;
+  u64 gen;
   ifaddr_arg_t ifa;
-  dns_arg_t dns;
 
   if (t == 0)
     return;
 
-  gw = ctx->ipcp.peer_addr ? ctx->ipcp.peer_addr : t->his_addr;
-  if (gw != 0)
-    {
-      default_route_arg_t dr;
-
-      clib_memset (&dr, 0, sizeof (dr));
-      dr.unit = (int) ctx->vif_index;
-      dr.sw_if_index = t->sw_if_index;
-      dr.pppoeclient_index = t->pppoeclient_index;
-      dr.session_seq = t->session_seq;
-      dr.is_add = 0;
-      dr.gateway = gw;
-      pppox_main_thread_effect ((void *) default_route_callback, (u8 *) &dr, sizeof (dr));
-    }
+  gen = ctx->ipcp.install_gen;
+  ctx->ipcp.install_gen = 0;
+  if (gen == 0)
+    return;
 
   clib_memset (&ifa, 0, sizeof (ifa));
   ifa.unit = (int) ctx->vif_index;
   ifa.sw_if_index = t->sw_if_index;
   ifa.pppoeclient_index = t->pppoeclient_index;
   ifa.session_seq = t->session_seq;
+  ifa.install_gen = gen;
   ifa.is_add = 0;
-  ifa.our_adr = ctx->ipcp.got_addr ? ctx->ipcp.got_addr : t->our_addr;
-  ifa.his_adr = gw;
-  ifa.net_mask = 32;
-  pppox_main_thread_effect ((void *) ifaddr_callback, (u8 *) &ifa, sizeof (ifa));
-
-  clib_memset (&dns, 0, sizeof (dns));
-  dns.unit = (int) ctx->vif_index;
-  dns.sw_if_index = t->sw_if_index;
-  dns.pppoeclient_index = t->pppoeclient_index;
-  dns.session_seq = t->session_seq;
-  pppox_main_thread_effect ((void *) dns_callback, (u8 *) &dns, sizeof (dns));
+  pppox_main_thread_effect (ifaddr_callback, (u8 *) &ifa, sizeof (ifa));
 }
 
 static void
 pppox_ppp_on_ipv6cp_up (ppp_ctx_t *ctx)
 {
-  pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (&pppox_main, ctx->vif_index);
+  pppox_main_t *pom = &pppox_main;
+  pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (pom, ctx->vif_index);
   if6addr_arg_t a;
+  u64 gen;
 
   if (t == 0)
     return;
+
+  if (++pom->next_install_gen == 0)
+    pom->next_install_gen = 1;
+  gen = pom->next_install_gen;
+  ctx->ipv6cp.install_gen = gen;
 
   clib_memset (&a, 0, sizeof (a));
   a.unit = (int) ctx->vif_index;
   a.sw_if_index = t->sw_if_index;
   a.pppoeclient_index = t->pppoeclient_index;
   a.session_seq = t->session_seq;
+  a.install_gen = gen;
   a.is_add = 1;
   pppox_make_ipv6_link_local_address (&a.our_ipv6, ctx->ipv6cp.got_iid);
   pppox_make_ipv6_link_local_address (&a.his_ipv6, ctx->ipv6cp.peer_iid);
-  pppox_main_thread_effect ((void *) if6addr_callback, (u8 *) &a, sizeof (a));
+  pppox_main_thread_effect (if6addr_callback, (u8 *) &a, sizeof (a));
 }
 
 static void
 pppox_ppp_on_ipv6cp_down (ppp_ctx_t *ctx)
 {
   pppox_virtual_interface_t *t = pppox_get_virtual_interface_by_unit (&pppox_main, ctx->vif_index);
+  u64 gen;
   if6addr_arg_t a;
 
   if (t == 0)
+    return;
+
+  gen = ctx->ipv6cp.install_gen;
+  ctx->ipv6cp.install_gen = 0;
+  if (gen == 0)
     return;
 
   clib_memset (&a, 0, sizeof (a));
@@ -1721,10 +2002,9 @@ pppox_ppp_on_ipv6cp_down (ppp_ctx_t *ctx)
   a.sw_if_index = t->sw_if_index;
   a.pppoeclient_index = t->pppoeclient_index;
   a.session_seq = t->session_seq;
+  a.install_gen = gen;
   a.is_add = 0;
-  pppox_make_ipv6_link_local_address (&a.our_ipv6, ctx->ipv6cp.got_iid);
-  pppox_make_ipv6_link_local_address (&a.his_ipv6, ctx->ipv6cp.peer_iid);
-  pppox_main_thread_effect ((void *) if6addr_callback, (u8 *) &a, sizeof (a));
+  pppox_main_thread_effect (if6addr_callback, (u8 *) &a, sizeof (a));
 }
 
 static void
@@ -1744,7 +2024,7 @@ pppox_ppp_on_link_down (ppp_ctx_t *ctx, u8 disconnect_reason)
   a.pppoeclient_index = t->pppoeclient_index;
   a.session_seq = t->session_seq;
   a.disconnect_reason = disconnect_reason;
-  pppox_main_thread_effect ((void *) cleanup_callback, (u8 *) &a, sizeof (a));
+  pppox_main_thread_effect (cleanup_callback, (u8 *) &a, sizeof (a));
 }
 
 static const ppp_ctx_hooks_t pppox_ppp_hooks = {

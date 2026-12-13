@@ -107,8 +107,8 @@ static const ppp_fsm_cell_t ppp_fsm_table[10][PPP_FSM_N_EVENTS] = {
     [PPP_FSM_EV_CLOSE] = C (PPP_FSM_CLOSED, ACT_NONE),
     [PPP_FSM_EV_TO_PLUS] = INV,
     [PPP_FSM_EV_TO_MINUS] = INV,
-    [PPP_FSM_EV_RCR_PLUS] = C (PPP_FSM_ACKSENT, ACT_RESET_CI | ACT_IRC | ACT_SCR | ACT_SCA),
-    [PPP_FSM_EV_RCR_MINUS] = C (PPP_FSM_REQSENT, ACT_RESET_CI | ACT_IRC | ACT_SCR | ACT_SCN),
+    [PPP_FSM_EV_RCR_PLUS] = C (PPP_FSM_ACKSENT, ACT_IRC | ACT_SCR | ACT_SCA),
+    [PPP_FSM_EV_RCR_MINUS] = C (PPP_FSM_REQSENT, ACT_IRC | ACT_SCR | ACT_SCN),
     [PPP_FSM_EV_RCA] = C (PPP_FSM_STOPPED, ACT_STA),
     [PPP_FSM_EV_RCN] = C (PPP_FSM_STOPPED, ACT_STA),
     [PPP_FSM_EV_RTR] = C (PPP_FSM_STOPPED, ACT_STA),
@@ -244,48 +244,114 @@ ppp_fsm_disarm_timer (ppp_fsm_t *f)
   pppoeclient_tw_stop (&f->timer_handle);
 }
 
-void
+u32
+ppp_fsm_max_ctrl_len (ppp_fsm_t *f)
+{
+  ppp_ctx_t *ctx = f ? ppp_fsm_get_ctx (f) : 0;
+  u32 max_len = PPP_PPPOE_DEF_MRU;
+
+  if (ctx != 0)
+    {
+      if (ctx->lcp.max_payload >= PPP_MIN_MRU)
+	max_len = ctx->lcp.max_payload;
+      if (ctx->lcp_fsm.state == PPP_FSM_OPENED && ctx->lcp.peer_mru >= PPP_MIN_MRU &&
+	  ctx->lcp.peer_mru < max_len)
+	max_len = ctx->lcp.peer_mru;
+    }
+
+  if (max_len > PPP_MAX_CTRL_LEN)
+    max_len = PPP_MAX_CTRL_LEN;
+  if (max_len < PPP_MIN_MRU)
+    max_len = PPP_MIN_MRU;
+  return max_len;
+}
+
+int
 ppp_fsm_send (ppp_fsm_t *f, u8 code, u8 id, const u8 *data, u32 len)
 {
   u8 buf[2 + PPP_MAX_CTRL_LEN];
-  u32 max_body = PPP_MAX_CTRL_LEN - PPP_CTRL_HDR_LEN;
-  u32 copy_len = clib_min (len, max_body);
-  u16 pkt_len = (u16) (PPP_CTRL_HDR_LEN + copy_len);
+  u32 max_body = ppp_fsm_max_ctrl_len (f) - PPP_CTRL_HDR_LEN;
+  u16 pkt_len;
 
-  if (f->sw_if_index == ~0U)
-    return;
+  if (f->sw_if_index == ~0U || len > max_body)
+    return -1;
+
+  pkt_len = (u16) (PPP_CTRL_HDR_LEN + len);
 
   ppp_put_u16_be (buf, f->protocol);
   buf[2] = code;
   buf[3] = id;
   ppp_put_u16_be (buf + 4, pkt_len);
-  if (copy_len > 0 && data != 0)
-    clib_memcpy (buf + 6, data, copy_len);
+  if (len > 0 && data != 0)
+    clib_memcpy (buf + 6, data, len);
 
-  pppoeclient_output_ctrl_pkt (f->sw_if_index, buf, (int) (2 + pkt_len));
+  return pppoeclient_output_ctrl_pkt (f->sw_if_index, buf, (int) (2 + pkt_len));
 }
 
 static void
 ppp_fsm_send_confreq (ppp_fsm_t *f, u8 is_retransmit)
 {
   u8 body[PPP_MAX_CTRL_LEN - PPP_CTRL_HDR_LEN];
+  u32 max_body = ppp_fsm_max_ctrl_len (f) - PPP_CTRL_HDR_LEN;
   u32 body_len = 0;
+  u8 ci_changed;
+  u8 need_new_id;
+  u8 send_id;
 
   if (is_retransmit && f->ops && f->ops->retransmit)
     f->ops->retransmit (f);
-  else if (!is_retransmit)
-    f->seen_ack = 0;
 
   if (f->ops && f->ops->add_ci)
-    body_len = f->ops->add_ci (f, body, sizeof (body));
+    body_len = f->ops->add_ci (f, body, max_body);
 
-  if (body_len > sizeof (body))
-    body_len = sizeof (body);
+  if (body_len > max_body)
+    {
+      f->retransmits = (f->retransmits > 0) ? (f->retransmits - 1) : 0;
+      ppp_fsm_arm_timer (f);
+      return;
+    }
 
-  if (!is_retransmit || f->reqid == 0)
-    f->reqid = ++f->id;
+  ci_changed = (!f->last_req_ci_valid || body_len != f->last_req_ci_len ||
+		(body_len > 0 && clib_memcmp (body, f->last_req_ci, body_len) != 0));
 
-  ppp_fsm_send (f, PPP_CODE_CONF_REQ, f->reqid, body, body_len);
+  /* Allocate a fresh request identifier on initial sends, option changes, or
+   * whenever no pending request is active / a prior ACK was already seen so
+   * stale or replayed ACKs cannot refresh the retry budget. */
+  need_new_id =
+    (!is_retransmit || f->seen_ack || !f->req_pending || ci_changed || !f->last_req_ci_valid);
+  send_id = need_new_id ? (u8) (f->id + 1) : f->reqid;
+
+  if (ppp_fsm_send (f, PPP_CODE_CONF_REQ, send_id, body, body_len) != 0)
+    {
+      /* Local TX drop/alloc failure: keep last committed reqid, snapshot,
+       * and pending flag intact, but consume retry budget so persistent
+       * local TX failures terminate deterministically via EV_TO_MINUS. */
+      f->retransmits = (f->retransmits > 0) ? (f->retransmits - 1) : 0;
+      ppp_fsm_arm_timer (f);
+      return;
+    }
+
+  if (need_new_id)
+    {
+      f->id = send_id;
+      f->reqid = send_id;
+      f->seen_ack = 0;
+    }
+
+  if (body_len <= sizeof (f->last_req_ci))
+    {
+      if (body_len > 0)
+	clib_memcpy (f->last_req_ci, body, body_len);
+      f->last_req_ci_len = (u16) body_len;
+      f->last_req_ci_valid = 1;
+    }
+  else
+    {
+      f->last_req_ci_len = 0;
+      f->last_req_ci_valid = 0;
+    }
+
+  f->req_pending = 1;
   f->retransmits = (f->retransmits > 0) ? (f->retransmits - 1) : 0;
   ppp_fsm_arm_timer (f);
 }
@@ -320,10 +386,40 @@ ppp_fsm_step (ppp_fsm_t *f, ppp_fsm_event_t ev, u8 peer_id, const u8 *reply_buf,
 
   act = cell.actions;
 
+  /* For pure Configure-Ack transitions (REQSENT/ACKRCVD/ACKSENT + RCR+),
+   * emit Configure-Ack BEFORE committing state or disarming timers so a local
+   * TX drop never falsely enters/stays in ACKSENT or OPENED. */
+  if ((act & (ACT_TLD | ACT_SCR)) == 0 && (act & ACT_SCA) && reply_code != 0)
+    {
+      if (ppp_fsm_send (f, reply_code, peer_id, reply_buf, reply_len) != 0)
+	{
+	  if (old_state == PPP_FSM_ACKSENT)
+	    f->state = PPP_FSM_REQSENT;
+	  return;
+	}
+      f->rnak_loops = 0;
+      act &= (u16) ~ACT_SCA;
+    }
+
   /* Commit state transition and stop timers before invoking callbacks */
   f->state = cell.next_state;
   if (act & ACT_STOP_TMR)
     ppp_fsm_disarm_timer (f);
+
+  if (ev == PPP_FSM_EV_DOWN || cell.next_state <= PPP_FSM_STOPPED)
+    {
+      f->nak_loops = 0;
+      f->rnak_loops = 0;
+      f->seen_ack = 0;
+      f->req_pending = 0;
+      f->last_req_ci_len = 0;
+      f->last_req_ci_valid = 0;
+    }
+  else if (ev == PPP_FSM_EV_RCA || ev == PPP_FSM_EV_RCN || cell.next_state <= PPP_FSM_STOPPING ||
+	   cell.next_state == PPP_FSM_OPENED)
+    {
+      f->req_pending = 0;
+    }
 
   if (act & ACT_TLD)
     {
@@ -335,18 +431,30 @@ ppp_fsm_step (ppp_fsm_t *f, ppp_fsm_event_t ev, u8 peer_id, const u8 *reply_buf,
 
   if (act & ACT_IRC)
     {
-      f->retransmits = f->max_conf_tx;
-      f->nak_loops = 0;
-      f->rnak_loops = 0;
-      if (old_state == PPP_FSM_REQSENT && ev == PPP_FSM_EV_RCA)
+      /* Once Conf-Nak has reached max_nak_loops (treat_as_reject phase), do
+       * not refresh the retransmit counter indefinitely on subsequent RCNs. */
+      if (!(ev == PPP_FSM_EV_RCN && f->nak_loops > f->max_nak_loops))
+	f->retransmits = f->max_conf_tx;
+      if (ev == PPP_FSM_EV_RCA &&
+	  (cell.next_state == PPP_FSM_ACKRCVD || cell.next_state == PPP_FSM_OPENED))
 	f->seen_ack = 1;
     }
+
+  if (ev == PPP_FSM_EV_RCA &&
+      (cell.next_state == PPP_FSM_ACKRCVD || cell.next_state == PPP_FSM_OPENED))
+    f->nak_loops = 0;
 
   if (act & ACT_IRC_T)
     f->retransmits = f->max_term_tx;
 
   if (act & ACT_RESET_CI)
     {
+      f->nak_loops = 0;
+      f->rnak_loops = 0;
+      f->seen_ack = 0;
+      f->req_pending = 0;
+      f->last_req_ci_len = 0;
+      f->last_req_ci_valid = 0;
       if (f->ops && f->ops->reset_ci)
 	f->ops->reset_ci (f);
     }
@@ -361,7 +469,21 @@ ppp_fsm_step (ppp_fsm_t *f, ppp_fsm_event_t ev, u8 peer_id, const u8 *reply_buf,
     ppp_fsm_send_confreq (f, (ev == PPP_FSM_EV_TO_PLUS));
 
   if ((act & (ACT_SCA | ACT_SCN)) && reply_code != 0)
-    ppp_fsm_send (f, reply_code, peer_id, reply_buf, reply_len);
+    {
+      if (ppp_fsm_send (f, reply_code, peer_id, reply_buf, reply_len) == 0)
+	{
+	  if (reply_code == PPP_CODE_CONF_ACK)
+	    f->rnak_loops = 0;
+	  else if (reply_code == PPP_CODE_CONF_NAK && f->rnak_loops < 255)
+	    f->rnak_loops++;
+	}
+      else if ((act & ACT_SCA) && f->state == PPP_FSM_ACKSENT)
+	{
+	  /* Never remain in ACKSENT if Configure-Ack failed locally, or a
+	   * peer Configure-Ack for our request would falsely enter OPENED. */
+	  f->state = PPP_FSM_REQSENT;
+	}
+    }
 
   if (act & ACT_STA)
     ppp_fsm_send (f, PPP_CODE_TERM_ACK, peer_id, 0, 0);
@@ -386,7 +508,11 @@ ppp_fsm_step (ppp_fsm_t *f, ppp_fsm_event_t ev, u8 peer_id, const u8 *reply_buf,
     }
 
   if (act & ACT_SCJ)
-    ppp_fsm_send (f, PPP_CODE_CODE_REJ, ++f->id, raw_pkt, raw_len);
+    {
+      u32 max_rej = ppp_fsm_max_ctrl_len (f) - PPP_CTRL_HDR_LEN;
+      u32 rej_len = clib_min (raw_len, max_rej);
+      ppp_fsm_send (f, PPP_CODE_CODE_REJ, ++f->id, raw_pkt, rej_len);
+    }
 
   if (act & ACT_TLS)
     {
@@ -402,6 +528,8 @@ ppp_fsm_step (ppp_fsm_t *f, ppp_fsm_event_t ev, u8 peer_id, const u8 *reply_buf,
 
   if (act & ACT_TLU)
     {
+      f->nak_loops = 0;
+      f->rnak_loops = 0;
       if (f->ops && f->ops->up)
 	f->ops->up (f);
     }
@@ -415,11 +543,14 @@ ppp_fsm_init (ppp_fsm_t *f)
   f->id = 0;
   f->reqid = 0;
   f->seen_ack = 0;
+  f->req_pending = 0;
   f->retransmits = 0;
   f->nak_loops = 0;
   f->rnak_loops = 0;
   f->restart_pending = 0;
   f->term_reason_len = 0;
+  f->last_req_ci_len = 0;
+  f->last_req_ci_valid = 0;
   if (f->timeout_sec == 0)
     f->timeout_sec = PPP_FSM_DEF_TIMEOUT;
   if (f->max_conf_tx == 0)
@@ -520,10 +651,60 @@ ppp_fsm_protrej (ppp_fsm_t *f)
   ppp_fsm_step (f, PPP_FSM_EV_RXJ_MINUS, 0, 0, 0, 0, 0, 0);
 }
 
+static u8
+ppp_fsm_rej_is_ordered_subset (const u8 *sent, u32 sent_len, const u8 *rej, u32 rej_len)
+{
+  u32 spos = 0;
+  u32 rpos = 0;
+
+  /* RFC 1661 Section 5.4: Conf-Rej must be a non-empty, ordered, verbatim
+   * subset of the Configuration Options from our last Configure-Request. */
+  if (rej_len == 0)
+    return 0;
+
+  while (rpos < rej_len)
+    {
+      u8 ropt_len;
+      u8 matched = 0;
+
+      if (rej_len - rpos < PPP_OPT_HDR_LEN)
+	return 0;
+      ropt_len = rej[rpos + 1];
+      if (ropt_len < PPP_OPT_HDR_LEN || rpos + ropt_len > rej_len)
+	return 0;
+
+      while (spos < sent_len)
+	{
+	  u8 sopt_len;
+
+	  if (sent_len - spos < PPP_OPT_HDR_LEN)
+	    return 0;
+	  sopt_len = sent[spos + 1];
+	  if (sopt_len < PPP_OPT_HDR_LEN || spos + sopt_len > sent_len)
+	    return 0;
+
+	  if (sopt_len == ropt_len && clib_memcmp (sent + spos, rej + rpos, ropt_len) == 0)
+	    {
+	      spos += sopt_len;
+	      matched = 1;
+	      break;
+	    }
+	  spos += sopt_len;
+	}
+
+      if (!matched)
+	return 0;
+      rpos += ropt_len;
+    }
+
+  return 1;
+}
+
 static void
 ppp_fsm_rx_confreq (ppp_fsm_t *f, u8 id, const u8 *data, u32 len)
 {
   u8 reply_buf[PPP_MAX_CTRL_LEN - PPP_CTRL_HDR_LEN];
+  u32 max_reply = ppp_fsm_max_ctrl_len (f) - PPP_CTRL_HDR_LEN;
   u32 reply_len = 0;
   u8 code = PPP_CODE_CONF_ACK;
   u8 reject_if_disagree;
@@ -537,21 +718,38 @@ ppp_fsm_rx_confreq (ppp_fsm_t *f, u8 id, const u8 *data, u32 len)
       return;
     }
 
+  /* Refuse peer Configure-Requests that exceed our current effective control
+   * TX payload cap instead of emitting a truncated or oversized reply. */
+  if (len > max_reply)
+    return;
+
+  /* When woken from STOPPED by a peer Configure-Request, reset local CI and
+   * loop counters BEFORE parsing the peer's first Configure-Request so the
+   * parsed peer options and rnak_loops are not overwritten afterwards. */
+  if (f->state == PPP_FSM_STOPPED)
+    {
+      f->nak_loops = 0;
+      f->rnak_loops = 0;
+      f->seen_ack = 0;
+      f->req_pending = 0;
+      f->last_req_ci_len = 0;
+      f->last_req_ci_valid = 0;
+      if (f->ops && f->ops->reset_ci)
+	f->ops->reset_ci (f);
+    }
+
   reject_if_disagree = (f->rnak_loops >= f->max_nak_loops);
   if (f->ops && f->ops->req_ci)
-    code =
-      f->ops->req_ci (f, data, len, reply_buf, &reply_len, sizeof (reply_buf), reject_if_disagree);
+    code = f->ops->req_ci (f, data, len, reply_buf, &reply_len, max_reply, reject_if_disagree);
   else if (len > 0)
     {
-      reply_len = clib_min (len, (u32) sizeof (reply_buf));
-      clib_memcpy (reply_buf, data, reply_len);
+      clib_memcpy (reply_buf, data, len);
+      reply_len = len;
       code = PPP_CODE_CONF_REJ;
     }
 
-  if (code == PPP_CODE_CONF_NAK)
-    f->rnak_loops++;
-  else if (code == PPP_CODE_CONF_ACK)
-    f->rnak_loops = 0;
+  if (code == 0)
+    return;
 
   ppp_fsm_step (f, (code == PPP_CODE_CONF_ACK) ? PPP_FSM_EV_RCR_PLUS : PPP_FSM_EV_RCR_MINUS, id,
 		reply_buf, reply_len, code, 0, 0);
@@ -572,11 +770,23 @@ ppp_fsm_rx_confack (ppp_fsm_t *f, u8 id, const u8 *data, u32 len)
   if (f->state < PPP_FSM_REQSENT)
     return;
 
-  if (id != f->reqid)
+  /* Ignore already-consumed or stale responses (including in OPENED or after
+   * a Term-Ack fallback from ACKRCVD -> REQSENT before a fresh Conf-Req). */
+  if (!f->req_pending || id != f->reqid)
     return;
 
-  if (f->ops && f->ops->ack_ci && f->ops->ack_ci (f, data, len) != 0)
-    return;
+  /* Compare against the exact wire snapshot of our last transmitted
+   * Configure-Request so mid-flight option toggles cannot cause spurious
+   * mismatches. */
+  if (f->last_req_ci_valid)
+    {
+      if (len != f->last_req_ci_len || (len > 0 && clib_memcmp (data, f->last_req_ci, len) != 0))
+	return;
+    }
+  else if (f->ops && f->ops->ack_ci && f->ops->ack_ci (f, data, len) != 0)
+    {
+      return;
+    }
 
   ppp_fsm_step (f, PPP_FSM_EV_RCA, id, 0, 0, 0, 0, 0);
 }
@@ -598,23 +808,49 @@ ppp_fsm_rx_confnak_rej (ppp_fsm_t *f, u8 code, u8 id, const u8 *data, u32 len)
   if (f->state < PPP_FSM_REQSENT)
     return;
 
-  if (id != f->reqid)
+  if (!f->req_pending || id != f->reqid)
     return;
 
   if (code == PPP_CODE_CONF_NAK)
     {
-      f->nak_loops++;
+      u8 treat_as_reject = (f->nak_loops >= f->max_nak_loops);
+      if (len == 0)
+	return;
       if (f->ops && f->ops->nak_ci)
-	ok = (f->ops->nak_ci (f, data, len, (f->nak_loops >= f->max_nak_loops)) == 0);
+	ok = (f->ops->nak_ci (f, data, len, treat_as_reject) == 0);
+      else
+	ok = 0;
+      if (!ok)
+	return;
+      if (f->nak_loops < 255)
+	f->nak_loops++;
     }
   else
     {
+      if (f->last_req_ci_valid)
+	{
+	  if (!ppp_fsm_rej_is_ordered_subset (f->last_req_ci, f->last_req_ci_len, data, len))
+	    return;
+	}
+      else
+	{
+	  u8 sent_buf[PPP_MAX_CTRL_LEN - PPP_CTRL_HDR_LEN];
+	  u32 sent_len = 0;
+
+	  if (f->ops && f->ops->add_ci)
+	    sent_len = f->ops->add_ci (f, sent_buf, sizeof (sent_buf));
+	  if (sent_len > sizeof (sent_buf) ||
+	      !ppp_fsm_rej_is_ordered_subset (sent_buf, sent_len, data, len))
+	    return;
+	}
+
       if (f->ops && f->ops->rej_ci)
 	ok = (f->ops->rej_ci (f, data, len) == 0);
+      else
+	ok = 0;
+      if (!ok)
+	return;
     }
-
-  if (!ok)
-    return;
 
   ppp_fsm_step (f, PPP_FSM_EV_RCN, id, 0, 0, 0, 0, 0);
 }

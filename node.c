@@ -92,6 +92,26 @@ pppoeclient_trace_extract_host_uniq (const pppoe_header_t *pppoe, u32 buf_len)
   return 0;
 }
 
+static_always_inline void
+pppoeclient_copy_buffer_chain (vlib_main_t *vm, vlib_buffer_t *b, u8 *dst, u32 len)
+{
+  vlib_buffer_t *cur = b;
+  u32 off = 0;
+
+  while (cur && off < len)
+    {
+      u32 copy_len = clib_min ((u32) cur->current_length, len - off);
+      if (copy_len > 0)
+	{
+	  clib_memcpy_fast (dst + off, vlib_buffer_get_current (cur), copy_len);
+	  off += copy_len;
+	}
+      if (!(cur->flags & VLIB_BUFFER_NEXT_PRESENT))
+	break;
+      cur = vlib_get_buffer (vm, cur->next_buffer);
+    }
+}
+
 VLIB_NODE_FN (pppoeclient_discovery_input_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *from_frame)
 {
@@ -114,6 +134,9 @@ VLIB_NODE_FN (pppoeclient_discovery_input_node)
 	  vlib_buffer_t *b0;
 	  u32 next0 = PPPOECLIENT_DISCOVERY_INPUT_NEXT_DROP;
 	  pppoe_header_t *pppoe0;
+	  u8 linear_stack[2048];
+	  u8 *linear_vec = 0;
+	  u32 pppoe_len;
 	  u32 error0 = 0;
 	  u16 trace_session_id = 0;
 	  u8 trace_code = 0;
@@ -129,18 +152,45 @@ VLIB_NODE_FN (pppoeclient_discovery_input_node)
 	  b0 = vlib_get_buffer (vm, bi0);
 	  discovery_pkts++;
 
-	  /* leaves current_data pointing at the pppoe header */
-	  pppoe0 = vlib_buffer_get_current (b0);
+	  /* Slow-path discovery packets may arrive in chained buffers: build
+	   * a read-only contiguous view spanning the entire buffer chain
+	   * without mutating b0 before parsing the PPPoE header and TLVs. */
+	  pppoe_len = vlib_buffer_length_in_chain (vm, b0);
+	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_NEXT_PRESENT))
+	    {
+	      u32 copy_len = clib_min (pppoe_len, (u32) (sizeof (pppoe_header_t) + 0xffffU));
+	      if (copy_len == 0)
+		{
+		  pppoe0 = vlib_buffer_get_current (b0);
+		}
+	      else if (copy_len <= sizeof (linear_stack))
+		{
+		  pppoeclient_copy_buffer_chain (vm, b0, linear_stack, copy_len);
+		  pppoe0 = (pppoe_header_t *) linear_stack;
+		}
+	      else
+		{
+		  vec_validate (linear_vec, copy_len - 1);
+		  pppoeclient_copy_buffer_chain (vm, b0, linear_vec, copy_len);
+		  pppoe0 = (pppoe_header_t *) linear_vec;
+		}
+	      pppoe_len = copy_len;
+	    }
+	  else
+	    {
+	      /* leaves current_data pointing at the pppoe header */
+	      pppoe0 = vlib_buffer_get_current (b0);
+	    }
 
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED) &&
-	      b0->current_length >= sizeof (pppoe_header_t))
+	      pppoe_len >= sizeof (pppoe_header_t))
 	    {
 	      trace_session_id = clib_net_to_host_u16 (pppoe0->session_id);
 	      trace_code = pppoe0->code;
-	      trace_host_uniq = pppoeclient_trace_extract_host_uniq (pppoe0, b0->current_length);
+	      trace_host_uniq = pppoeclient_trace_extract_host_uniq (pppoe0, pppoe_len);
 	    }
 
-	  if (PREDICT_FALSE (b0->current_length < sizeof (pppoe_header_t)))
+	  if (PREDICT_FALSE (pppoe_len < sizeof (pppoe_header_t)))
 	    {
 	      error0 = PPPOECLIENT_ERROR_BAD_VER_TYPE;
 	      goto trace00;
@@ -164,9 +214,10 @@ VLIB_NODE_FN (pppoeclient_discovery_input_node)
 	      goto trace00;
 	    }
 
-	  error0 = consume_pppoe_discovery_pkt (bi0, b0, pppoe0);
+	  error0 = consume_pppoe_discovery_pkt (bi0, b0, pppoe0, pppoe_len);
 
 	trace00:
+	  vec_free (linear_vec);
 	  b0->error = error0 ? node->errors[error0] : 0;
 
 	  if (PREDICT_FALSE (b0->flags & VLIB_BUFFER_IS_TRACED))
@@ -697,8 +748,8 @@ pppoeclient_session_input_one (vlib_main_t *vm, pppoeclient_main_t *pem, vlib_bu
 	   ppp_proto == PPP_PROTOCOL_ipcp || ppp_proto == PPP_PROTOCOL_ipv6cp ||
 	   ppp_proto == PPP_PROTOCOL_chap)
     {
-      /* Set PPP control frame length for pppox-input. */
-      pppox_buffer (b)->len = b->current_length;
+      /* Set full PPP control frame length (across buffer chain) for pppox-input. */
+      pppox_buffer (b)->len = decl_len;
       if (PREDICT_TRUE (pppox_main.input_fq_index != ~0))
 	r->handoff = 1;
       else
@@ -729,7 +780,7 @@ pppoeclient_session_input_one (vlib_main_t *vm, pppoeclient_main_t *pem, vlib_bu
 
       if (count <= 16)
 	{
-	  pppox_buffer (b)->len = b->current_length;
+	  pppox_buffer (b)->len = decl_len;
 	  if (PREDICT_TRUE (pppox_main.input_fq_index != ~0))
 	    r->handoff = 1;
 	  else
@@ -1037,11 +1088,47 @@ pppoeclient_session_output_one (vlib_main_t *vm, pppoeclient_main_t *pem, vlib_b
     }
 
   ppp_len = vlib_buffer_length_in_chain (vm, b);
-  if (PREDICT_FALSE (ppp_len > 0xffff))
-    {
-      error = PPPOECLIENT_ERROR_BAD_LENGTH;
-      goto out;
-    }
+  {
+    u32 max_l3_mtu = __atomic_load_n (&c->effective_tx_mtu, __ATOMIC_ACQUIRE);
+    u32 session_cap = __atomic_load_n (&c->session_max_payload, __ATOMIC_ACQUIRE);
+    u32 link_mtu = 0;
+    u32 carrier_max = PPPOECLIENT_MTU_DEFAULT;
+    vnet_sw_interface_t *pppox_sw = vnet_get_sw_interface (vnm, pppox_sw_if_index);
+
+    if (hw->max_frame_size > hw->frame_overhead)
+      link_mtu = hw->max_frame_size - hw->frame_overhead;
+    if (sup_sw->mtu[VNET_MTU_L3] > 0)
+      link_mtu =
+	link_mtu ? clib_min (link_mtu, sup_sw->mtu[VNET_MTU_L3]) : sup_sw->mtu[VNET_MTU_L3];
+    if (sw->mtu[VNET_MTU_L3] > 0)
+      link_mtu = link_mtu ? clib_min (link_mtu, sw->mtu[VNET_MTU_L3]) : sw->mtu[VNET_MTU_L3];
+    if (link_mtu > 0)
+      carrier_max = (link_mtu >= PPP_MIN_MRU + 8) ? clib_min (link_mtu - 8, (u32) 0xffffU) : 0;
+
+    if (PREDICT_FALSE (carrier_max < PPP_MIN_MRU))
+      {
+	error = PPPOECLIENT_ERROR_BAD_LENGTH;
+	goto out;
+      }
+
+    if (PREDICT_FALSE (session_cap == 0))
+      session_cap = PPPOECLIENT_MTU_DEFAULT;
+    if (PREDICT_FALSE (max_l3_mtu == 0))
+      max_l3_mtu = session_cap;
+    else if (session_cap < max_l3_mtu)
+      max_l3_mtu = session_cap;
+    if (carrier_max < max_l3_mtu)
+      max_l3_mtu = carrier_max;
+    if (pppox_sw && pppox_sw->mtu[VNET_MTU_L3] > 0 && pppox_sw->mtu[VNET_MTU_L3] < max_l3_mtu)
+      max_l3_mtu = pppox_sw->mtu[VNET_MTU_L3];
+
+    if (PREDICT_FALSE (max_l3_mtu < PPP_MIN_MRU || ppp_len < sizeof (u16) ||
+		       ppp_len > max_l3_mtu + sizeof (u16) || ppp_len > 0xffff))
+      {
+	error = PPPOECLIENT_ERROR_BAD_LENGTH;
+	goto out;
+      }
+  }
 
   if (PREDICT_FALSE (b->flags & VNET_BUFFER_F_OFFLOAD))
     vnet_calc_checksums_inline (vm, b, b->flags & VNET_BUFFER_F_IS_IP4,
@@ -1406,8 +1493,9 @@ pppoeclient_dispatch_one (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi, u3
   access_sw_if_index = pppoeclient_resolve_access_sw_if_index (pem, sup_sw_if_index, &tags);
   if (access_sw_if_index == ~0)
     {
-      /* No configured client owns this (port, tag stack): stay out of the
-       * way and let the rest of the device-input arc see the frame. */
+      /* No configured pppoeclient owns this (port, tag stack): pass the frame
+       * along device-input to ethernet-input so other VLAN sub-interfaces or
+       * the official pppoe plugin ethertype handlers still receive it. */
       vnet_feature_next (next, b);
       return 0;
     }
@@ -1420,6 +1508,17 @@ pppoeclient_dispatch_one (vlib_main_t *vm, vlib_node_runtime_t *node, u32 bi, u3
 
   if (ethertype == ETHERNET_TYPE_PPPOE_DISCOVERY)
     {
+      if (PREDICT_FALSE ((b->flags & VLIB_BUFFER_NEXT_PRESENT) &&
+			 b->current_length <
+			   l2_hdr_len + sizeof (pppoe_header_t) + VLIB_BUFFER_MIN_CHAIN_SEG_SIZE))
+	{
+	  if (vlib_buffer_chain_linearize (vm, b) == 0)
+	    {
+	      vlib_node_increment_counter (vm, node->node_index, PPPOECLIENT_ERROR_BAD_LENGTH, 1);
+	      *next = PPPOECLIENT_DISPATCH_NEXT_DROP;
+	      return 0;
+	    }
+	}
       vlib_buffer_advance (b, l2_hdr_len);
       if (pem->discovery_fq_index != ~0)
 	{
@@ -1583,9 +1682,13 @@ VLIB_REGISTER_NODE (pppoeclient_dispatch_node) = {
   .format_trace = format_pppoeclient_dispatch_trace,
 };
 
-/* Register pppoeclient-dispatch as a feature on device-input arc.
- * It runs AFTER pppoe-input so the official pppoe plugin gets first dibs
- * on server-side sessions, while pppoeclient handles client-side traffic. */
+/* Register pppoeclient-dispatch on device-input before ethernet-input so
+ * pppoeclient avoids conflicting with the official pppoe plugin's global
+ * 0x8863/0x8864 ethertype registrations.  Ordering after pppoe-input allows
+ * coexistence across separate physical ports; enabling the official pppoe
+ * server device-input feature and pppoeclient on the same physical parent
+ * port (even on different VLAN sub-interfaces) is mutually exclusive because
+ * device-input runs on the physical port and pppoe-input runs first. */
 VNET_FEATURE_INIT (pppoeclient_dispatch_feat, static) = {
   .arc_name = "device-input",
   .node_name = "pppoeclient-dispatch",

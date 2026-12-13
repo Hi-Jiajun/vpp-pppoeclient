@@ -67,11 +67,12 @@ typedef enum
 #define PPPOE_TW_GET_IDX(uid)	    ((uid) & 0x0fffffffU)
 
 /* Control packet framing */
-#define PPP_CTRL_HDR_LEN 4
-#define PPP_OPT_HDR_LEN	 2
-#define PPP_DEF_MRU	 1500
-#define PPP_MIN_MRU	 128
-#define PPP_MAX_CTRL_LEN 1492
+#define PPP_CTRL_HDR_LEN  4
+#define PPP_OPT_HDR_LEN	  2
+#define PPP_DEF_MRU	  1500 /* RFC 1661 generic PPP default MRU */
+#define PPP_PPPOE_DEF_MRU 1492 /* RFC 2516 Section 7 standard PPPoE MRU/MTU */
+#define PPP_MIN_MRU	  128
+#define PPP_MAX_CTRL_LEN  1500
 
 /* RFC 1661 LCP/NCP control codes */
 #define PPP_CODE_CONF_REQ    1
