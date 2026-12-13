@@ -17,11 +17,11 @@ A high-performance userspace PPPoE client plugin for the [FD.io VPP](https://fd.
 
 ## ✨ Highlights
 
-- **Userspace-native**: runs entirely inside VPP's vectorized dataplane, eliminating the context-switch overhead of classic `pppd` + kernel tunnel setups
-- **Single consolidated plugin**: PPPoE discovery, the PPPoX control plane, PAP/CHAP-MD5 (credentials up to 255 bytes), and LCP/IPCP/IPv6CP ship as a single `pppoeclient_plugin.so`
+- **Pure Apache-2.0 userspace-native**: runs entirely inside VPP's vectorized dataplane with a clean-room `vppinfra` PPP control plane (RFC 1661/1334/1994/1321/1332/1877/5072), zero third-party `pppd` source code, and zero `OpenSSL` (`libssl`/`libcrypto`) build or runtime dependency (fully compatible with `-DVPP_CRYPTO_ENGINES=none`)
+- **Single consolidated plugin & event-driven timers**: PPPoE discovery and the native PPPoX control plane (LCP, PAP, CHAP-MD5, self-contained RFC 1321 MD5, IPCP, IPv6CP, credentials up to 255 bytes) ship as a single `pppoeclient_plugin.so`, scheduled by a single `tw_timer_wheel_1t_3w_1024sl_ov` with zero polling when idle
 - **VLAN / QinQ & wildcard sub-interfaces**: native single-tag Dot1Q, double-tag QinQ (`802.1ad` + `802.1q`), and wildcard / `default` sub-interface session VLAN auto-learning with `O(1)` bihash dispatch; coexists cleanly with VPP's server-side `pppoe_plugin.so`
 - **TCP MSS clamping & MTU control**: clamps IPv4/IPv6 TCP SYN MSS in the dataplane to prevent fragmentation; on standard 1500-MTU Ethernet WAN links, pass `mtu 1492 mru 1492` explicitly (when `mtu` is omitted, LCP defaults to 1500 while TCP MSS fallback uses 1492)
-- **Concurrent multi-session dialling**: each PPPoE session creates a dedicated virtual interface (customizable via `name wan0`), supporting up to **128 concurrent sessions** per process by default (`NUM_PPP = 128`, tunable at compile time)
+- **Dynamic multi-session scaling without static limits**: each PPPoE session creates a dedicated virtual interface (customizable via `name wan0`), backed by VPP dynamic `pool` and `O(1)` `clib_bihash` storage with no static `NUM_PPP = 128` limit (verified beyond 128 concurrent sessions in regression tests)
 - **Decoupled DHCPv6 IA-NA / PD integration**: resolves `dhcp_plugin.so` runtime symbols dynamically via `vlib_get_plugin_symbol` with zero hard link-time dependency, exposing WAN IPv6 addresses and delegated prefixes directly in `show pppoe client detail` and Binary API dumps
 - **Session persistence & reliable exit PADT**: persists session ID and AC MAC atomically; on drivers backed by a host Linux netdev (`rdma`, `af_packet`, `af_xdp`), VPP exit transmits raw `AF_PACKET` PADT frames directly so ISP BRAS peers release sessions immediately (note: DPDK `vfio-pci` interfaces have no host kernel netdev during process teardown, while runtime `del` / `stop` / `restart` always send PADT through the VPP dataplane)
 - **Granular backoff, jitter & rediscovery cooldown**:
@@ -30,7 +30,7 @@ A high-performance userspace PPPoE client plugin for the [FD.io VPP](https://fd.
   - Dedicated PAP/CHAP auth-failure exponential backoff (`30s -> 60s -> 120s -> 240s -> 300s`);
   - Configurable `cooldown` (**default `30s`**, range `1..300s`) for non-auth disconnects (peer PADT, LCP Echo timeout, operator `restart`), plus global `set pppoe client backoff-jitter <0..0.5>` to prevent reconnection storms
 - **Rich observability**: per-client and orphan control-frame ring buffers (`show pppoe client history / summary / debug`) filterable by code, disposition, parse error, and Host-Uniq-less fallback match reason
-- **Comprehensive tests & line-rate performance**: [6266-line Python regression suite (104 test methods)](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py); **27.78 Mpps** single-core forwarding (**36.4 cycles/packet** for the PPPoE path) and **9.23 Gbps** 4-stream TCP over 10G — see [Performance Benchmarks](./docs/PERFORMANCE_EN.md)
+- **Comprehensive tests & line-rate performance**: [6593-line Python regression suite (109 test methods)](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py); **27.78 Mpps** single-core forwarding (**36.4 cycles/packet** for the PPPoE path) and **9.23 Gbps** 4-stream TCP over 10G — see [Performance Benchmarks](./docs/PERFORMANCE_EN.md)
 
 ## 🏗️ Architecture
 
@@ -41,7 +41,7 @@ flowchart LR
     HW["Physical NIC<br/>(DPDK / AF_XDP / RDMA)"]
     DISP["pppoeclient-dispatch<br/>(device-input arc)"]
     PPPoE["PPPoE Client<br/>(discovery + session fastpath)"]
-    PPPoX["PPPoX & pppd Stack<br/>(LCP / PAP / CHAP / IPCP / IPv6CP)"]
+    PPPoX["PPPoX & Native PPP Stack<br/>(LCP / PAP / CHAP-MD5 / IPCP / IPv6CP)"]
     DHCP["DHCP Plugin<br/>(DHCPv6 IA-NA / PD)<br/><i>dynamic symbol load</i>"]
     TUN["Virtual P2P if<br/>(wan0 / pppox0)"]
   end
@@ -54,7 +54,7 @@ flowchart LR
   TUN <--> UPPER["Upper-layer Routing & Linux-CP<br/>(ip4-unicast / ip6-unicast)"]
 ```
 
-- **Control/dataplane split**: PPPoE discovery (`pppoeclient-discovery-input`) and PPP control packets (`pppox-input`, FSM state machines, and timers) hand off via `vlib_handoff` to the VPP main thread (`thread 0`), while established session traffic (`pppoeclient-session-input` / `pppoeclient-session-output`, VLAN/QinQ encap/decap, and TCP MSS clamping) runs locklessly in parallel across worker threads.
+- **Control/dataplane split**: PPPoE discovery (`pppoeclient-discovery-input`) and native PPP control packets (`pppox-input`, table-driven RFC 1661 FSM, and event-driven `tw_timer_wheel_1t_3w_1024sl_ov` timers) hand off via `vlib_handoff` to the VPP main thread (`thread 0`) without locks, while established session traffic (`pppoeclient-session-input` / `pppoeclient-session-output`, VLAN/QinQ encap/decap, and TCP MSS clamping) runs locklessly in parallel across worker threads.
 
 ## 🚀 Quick Start
 
@@ -81,7 +81,7 @@ sudo dnf install ./vpp-pppoeclient-plugins-v27.02-rc0-fedora43.x86_64.rpm
 ```
 
 > **Host VPP ABI matching**: VPP development snapshots (`27.02-rc0~...`) do not guarantee binary plugin ABI stability across commits. Install `vpp` / `vpp-plugin-core` built from the **matching VPP commit** listed in the release notes.
-> The no-output TX node rename guard (Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) / `068fd58dc6`) is already merged in official `FDio/vpp@master`. When built against plain upstream master without pending Gerrit [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868), PPPoE dialling and forwarding work normally and only the DHCPv6 runtime section in `show pppoe client detail` reports `<unavailable>`.
+> Both the no-output TX node rename guard (Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) / `068fd58dc6`) and the DHCPv6 runtime state exports (Gerrit [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) / `a861b9c3b2`) are merged in official `FDio/vpp@master`, so building against current upstream master works out of the box with full DHCPv6 IA-NA/PD runtime observability and zero extra host patches.
 
 ### 2. Minimal `/etc/vpp/startup.conf`
 
@@ -221,14 +221,14 @@ cmake --build build-plugin
 This repository uses a **two-branch layout** separating release tooling from pure plugin commit history:
 
 ```text
-main branch (packaging, CI & docs)       master branch (plugin subtree mirroring src/plugins/pppoeclient)
-├── .github/workflows/                   ├── CMakeLists.txt / FEATURE.yaml / PROVENANCE.md
-│   ├── ci.yml                           ├── pppoeclient.api / pppoeclient_api.c
+main branch (packaging, CI & docs)       master branch (pure Apache-2.0 plugin subtree, 24 files / 15,890 lines)
+├── .github/workflows/                   ├── CMakeLists.txt / FEATURE.yaml
+│   ├── ci.yml                           ├── pppoeclient.api / pppoeclient_api.c / pppoeclient_error.def
 │   ├── mirror-from-upstream.yml         ├── pppoeclient.h / pppoeclient.c / node.c
 │   └── auto-release.yml                 └── pppox/
-├── scripts/                                 ├── pppox.h / pppox.c / node.c / cli.c
-│   ├── build-binary-packages.sh             └── pppd/ (LCP, PAP, CHAP-MD5, IPCP, IPv6CP, FSM)
-│   ├── verify-prebuilt-package.sh
+├── scripts/                                 ├── pppox.h / pppox.c / pppox_error.def / node.c / cli.c
+│   ├── build-binary-packages.sh             ├── ppp_proto.h / ppp_fsm.{h,c} / ppp_lcp.{h,c}
+│   ├── verify-prebuilt-package.sh           └── ppp_auth.{h,c} / ppp_md5.{h,c} / ppp_ncp.{h,c}
 │   └── get-latest-fdio-stable-tag.sh
 ├── docs/PERFORMANCE{,_EN}.md
 └── LICENSE / NOTICE / THIRD_PARTY_LICENSES.md
@@ -242,8 +242,8 @@ main branch (packaging, CI & docs)       master branch (plugin subtree mirroring
 | [`#45674`](https://gerrit.fd.io/r/c/vpp/+/45674) | `dhcp: export DHCPv6 runtime state for PPPoE observability` | **MERGED** (`0a143dac63`) |
 | [`#45677`](https://gerrit.fd.io/r/c/vpp/+/45677) | `linux-cp: tolerate missing neighbor on delete` | **MERGED** (`710b0bea14`) |
 | [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) | `interface: skip tx node rename for no-output device classes` | **MERGED** (`068fd58dc6`) |
-| [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) | `dhcp: export DHCPv6 runtime state getters` | **OPEN** (`Verified+1`, awaiting review) |
-| [`#45678`](https://gerrit.fd.io/r/c/vpp/+/45678) | `pppoeclient: add PPPoE client plugin` | **OPEN** (`Verified+1`, main plugin CL) |
+| [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) | `dhcp: export DHCPv6 runtime state getters` | **MERGED** (`a861b9c3b2`) |
+| [`#45678`](https://gerrit.fd.io/r/c/vpp/+/45678) | `pppoeclient: add PPPoE client plugin` | **OPEN** (PS 153 pure `Apache-2.0` native PPP control plane, zero `pppd` / `OpenSSL`) |
 | [`#45675`](https://gerrit.fd.io/r/c/vpp/+/45675) / [`#47281`](https://gerrit.fd.io/r/c/vpp/+/47281) | DPDK MFIB debug log level / DHCPv6-PD crash fix without link-local | **OPEN** (independent companion fixes) |
 
 [`mirror-from-upstream.yml`](./.github/workflows/mirror-from-upstream.yml) runs daily to split `src/plugins/pppoeclient` onto `master` and triggers [`auto-release.yml`](./.github/workflows/auto-release.yml) whenever new plugin commits land.
@@ -257,9 +257,7 @@ main branch (packaging, CI & docs)       master branch (plugin subtree mirroring
 
 ## 📜 License
 
-Repository-owned code is licensed under [Apache-2.0](./LICENSE) — project attributions and the mixed-license overview live in [`NOTICE`](./NOTICE).
-
-The `pppd`-derived files under `pppox/pppd/` retain their permissive upstream licenses (`BSD-Attribution-HPND-disclaimer`, `HPND-INRIA-IMAG`, `Mackerras-3-Clause`, `Mackerras-3-Clause-acknowledgment`). Representative upstream copyright notices and disclaimers are collected in [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md).
+This entire repository (all scripts, workflows, and docs on `main`, as well as all 24 plugin source files on `master`) is 100% licensed under [Apache-2.0](./LICENSE), with all third-party `pppd`-derived files removed and zero `OpenSSL` (`libssl`/`libcrypto`) dependency. See [`NOTICE`](./NOTICE) for copyright attributions and [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md) for the third-party code removal summary.
 
 ---
 

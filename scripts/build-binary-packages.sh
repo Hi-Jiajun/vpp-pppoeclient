@@ -440,13 +440,12 @@ echo "Compiling plugin binaries"
 "${CMAKE_BIN}" --install "${CMAKE_BUILD_DIR}" >/dev/null
 
 # Host-contract gates:
-# - Gerrit #46749 (068fd58dc6, vnet_rename_interface no-output guard) and
-#   #45674 (0a143dac63, initial DHCPv6 PD runtime exports) are merged in
-#   official FDio/vpp@master;
-# - Gerrit #47868 (dhcp6_ia_na_client_get_runtime + dhcp6_pd_client_get_runtime
-#   __clib_export) is still pending review on Gerrit.
-# Fork builds must export all 4 symbols; upstream-only builds warn if #47868
-# is not yet merged.
+# - Gerrit #46749 (068fd58dc6, vnet_rename_interface no-output guard),
+#   #45674 (0a143dac63, initial DHCPv6 PD runtime exports), and
+#   #47868 (a861b9c3b2, dhcp6_*_get_runtime __clib_export symbols) are all
+#   merged in official FDio/vpp@master.
+# Fork builds fail immediately if any symbol is missing; older custom refs
+# warn so non-DHCPv6 builds remain inspectable.
 VPP_FORK_BUILD=0
 if [[ "${VPP_REPO_URL}" == *"Hi-Jiajun/vpp"* ]]; then
   VPP_FORK_BUILD=1
@@ -522,7 +521,7 @@ cat > "${DOCROOT}/README.md" <<EOF
 
 This package contains the prebuilt VPP plugin binary:
 
-- pppoeclient_plugin.so  (bundles the PPPoE client and the PPPoX core)
+- pppoeclient_plugin.so  (pure Apache-2.0 PPPoE client and native PPPoX control plane)
 
 It also includes the API JSON descriptor:
 
@@ -550,9 +549,8 @@ Usage:
 Notes:
 - VPP does not guarantee plugin ABI stability across development snapshots; match the host VPP commit on non-release builds
 - Source-based integration is documented in the repository README
-- See NOTICE for the repository attribution notice
-- See THIRD_PARTY_LICENSES.md for mixed third-party licensing (including the
-  full upstream notices) in the pppd-derived sources
+- Pure Apache-2.0 implementation with zero bundled third-party pppd code and zero OpenSSL runtime dependency
+- See LICENSE, NOTICE, and THIRD_PARTY_LICENSES.md for license and attribution details
 EOF
 
 VPP_DEPENDS_ARGS=(-d "vpp")
@@ -574,16 +572,10 @@ if [[ "${VPP_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
       ;;
   esac
   if [[ "${PACKAGE_TYPE}" == "deb" ]]; then
-    VPP_DEPENDS_ARGS=(-d "vpp >= ${VPP_VERSION}" -d "vpp << ${VPP_NEXT_SERIES}~")
-    if [[ "${LOOSE_VPP_DEP}" -eq 0 ]] && command -v dpkg >/dev/null 2>&1 && command -v ldd >/dev/null 2>&1; then
-      CRYPTO_LIB_PATH="$(ldd "${PPPOECLIENT_SO}" | awk '/libcrypto\.so/{print $3; exit}')"
-      if [[ -n "${CRYPTO_LIB_PATH}" && -e "${CRYPTO_LIB_PATH}" ]]; then
-        CRYPTO_DEB_PKG="$(dpkg -S "$(readlink -f "${CRYPTO_LIB_PATH}")" 2>/dev/null | head -n 1 | cut -d: -f1 || true)"
-        if [[ -n "${CRYPTO_DEB_PKG}" ]]; then
-          echo "Detected Debian/Ubuntu OpenSSL runtime package: ${CRYPTO_DEB_PKG}"
-          VPP_DEPENDS_ARGS+=(-d "${CRYPTO_DEB_PKG}")
-        fi
-      fi
+    if [[ "${LOOSE_VPP_DEP}" -eq 1 ]]; then
+      VPP_DEPENDS_ARGS=(-d "vpp >= ${VPP_VERSION}" -d "vpp << ${VPP_NEXT_SERIES}~")
+    else
+      VPP_DEPENDS_ARGS=(-d "vpp >= ${VPP_VERSION}" -d "vpp << ${VPP_NEXT_SERIES}~")
     fi
   else
     VPP_DEPENDS_ARGS=(-d "vpp >= ${VPP_VERSION}" -d "vpp < ${VPP_NEXT_SERIES}")
@@ -601,7 +593,7 @@ FPM_ARGS=(
   -a "${PACKAGE_ARCH}"
   --description "Prebuilt VPP PPPoE client plugin for ${VPP_REF} (source ${VPP_REPO_URL}@${VPP_REF_LABEL} ${VPP_COMMIT_SHORT})"
   --url "https://github.com/Hi-Jiajun/vpp-pppoeclient"
-  --license "Apache-2.0 AND BSD-Attribution-HPND-disclaimer AND HPND-INRIA-IMAG AND Mackerras-3-Clause AND Mackerras-3-Clause-acknowledgment"
+  --license "Apache-2.0"
   --maintainer "Jiajun Liang"
   --package "${OUTPUT_DIR}/${ASSET_NAME}"
   -C "${PKGROOT}"

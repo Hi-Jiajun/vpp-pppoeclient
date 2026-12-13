@@ -128,8 +128,8 @@ jobs:
           SPLIT_TIP: ${{ steps.split.outputs.split_tip }}
         run: |
           # Build packages from the same branch this workflow just mirrored
-          # (carries #45678 plus pending #47868 dhcp6_*_get_runtime exports;
-          # #46749 is already merged in official FDio/vpp@master).
+          # (carries pure Apache-2.0 #45678; #46749 and #47868 are already
+          # merged in official FDio/vpp@master).
           gh workflow run auto-release.yml \
             --repo "${{ github.repository }}" \
             --ref "${{ github.ref_name }}" \

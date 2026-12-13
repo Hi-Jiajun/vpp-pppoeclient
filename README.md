@@ -17,11 +17,11 @@
 
 ## ✨ 核心特性
 
-- **用户态原生实现**：完全运行于 VPP 向量化数据面，避开传统 `pppd` + 内核隧道的上下文切换开销
-- **单插件整合**：PPPoE 发现、PPPoX 控制面、PAP/CHAP-MD5 认证（最长支持 255 字节用户名/密码）、LCP/IPCP/IPv6CP 协商统一打包为单一 `pppoeclient_plugin.so`
+- **纯 Apache-2.0 用户态原生实现**：完全运行于 VPP 向量化数据面，基于 `vppinfra` 原语从零实现 RFC 1661/1334/1994/1321/1332/1877/5072 原生 PPP 控制面；零第三方 `pppd` 源码、零 `OpenSSL`（`libssl`/`libcrypto`）构建及运行依赖（完全兼容 `-DVPP_CRYPTO_ENGINES=none`）
+- **单插件整合与零轮询调度**：PPPoE 发现、PPPoX 原生控制面（LCP / PAP / CHAP-MD5 / RFC 1321 MD5 / IPCP / IPv6CP，支持最长 255 字节凭据）统一打包为单一 `pppoeclient_plugin.so`，由单一事件驱动时间轮 `tw_timer_wheel_1t_3w_1024sl_ov` 调度，空闲时零唤醒
 - **VLAN / QinQ 与通配子接口**：原生支持单层 Dot1Q、双层 QinQ（`802.1ad` + `802.1q`）及 wildcard / `default` 子接口的会话 VLAN 自动学习与 `O(1)` bihash 分发，可与官方服务端 `pppoe_plugin.so` 和平共存
 - **TCP MSS Clamping 与 MTU 约束**：数据面自动按链路 L3 MTU 钳制 IPv4/IPv6 TCP SYN MSS 避免分片；普通 1500 MTU 以太网光猫场景建议显式配置 `mtu 1492 mru 1492`（未指定 `mtu` 时 LCP 默认按 1500 请求，MSS 兜底按 1492 计算）
-- **多实例并发拨号**：每条 PPPoE 会话映射独立虚拟接口（支持 `name wan0` 自定义业务接口名），单进程默认编译上限支持 **128 路**并发会话（`NUM_PPP = 128`，源码编译可按需调大）
+- **无静态上限动态多实例拨号**：每条 PPPoE 会话映射独立虚拟接口（支持 `name wan0` 自定义业务接口名），基于 VPP 动态 `pool` 与 `O(1)` `clib_bihash` 存储弹性扩容，无 `NUM_PPP = 128` 静态会话上限（回归测试已覆盖超过 128 路并发建链与回收）
 - **DHCPv6 IA-NA / PD 零耦合集成**：运行时通过 `vlib_get_plugin_symbol` 动态解析 `dhcp_plugin.so` 的导出符号，`show pppoe client detail` 与 Binary API 直接呈现公网 IPv6 地址与下游 PD 委派前缀租约状态
 - **会话持久化与退出可靠 PADT**：会话状态原子落盘；在 `rdma`、`af_packet`、`af_xdp` 等保留宿主机 Linux 内核 netdev 的驱动下，VPP 进程退出时直接经 raw `AF_PACKET` 套接字补发 PADT 确保局端即时释放在线状态（注：DPDK `vfio-pci` 直通网卡在宿主机内核无对应 netdev，退出阶段不发 raw PADT，但运行态 `del` / `stop` / `restart` 经 VPP 数据面发 PADT 不受影响）
 - **精细化退避、抖动与重拨冷却**：
@@ -30,7 +30,7 @@
   - PAP/CHAP 鉴权失败独立指数退避（`30s -> 60s -> 120s -> 240s -> 300s`）；
   - 非鉴权断线（对端 PADT / LCP Echo 超时 / 手动 `restart`）走可配置重拨冷却 `cooldown`（**默认 `30s`**，范围 `1..300s`），并支持全局抖动 `set pppoe client backoff-jitter <0..0.5>` 消除重连风暴
 - **全维度可观测性**：内置每客户端与全局孤儿控制帧环形历史（`show pppoe client history / summary / debug`），支持按报文类型、采纳结果与无 `Host-Uniq` 回退匹配原因精准过滤
-- **完整回归测试与线速性能**：[6266 行 Python 回归测试（104 个测试方法）](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py)；单核转发 **27.78 Mpps**（PPPoE 路径仅 **36.4 cycles/包**），10G 网卡 4 流 TCP 实测 **9.23 Gbps**（详见 [性能基准测试](./docs/PERFORMANCE.md)）
+- **完整回归测试与线速性能**：[6593 行 Python 回归测试（109 个测试方法）](https://github.com/Hi-Jiajun/vpp/blob/feat/pr-pppoeclient/test/test_pppoeclient.py)；单核转发 **27.78 Mpps**（PPPoE 路径仅 **36.4 cycles/包**），10G 网卡 4 流 TCP 实测 **9.23 Gbps**（详见 [性能基准测试](./docs/PERFORMANCE.md)）
 
 ## 🏗️ 架构概览
 
@@ -41,7 +41,7 @@ flowchart LR
     HW["Physical NIC<br/>(DPDK / AF_XDP / RDMA)"]
     DISP["pppoeclient-dispatch<br/>(device-input arc)"]
     PPPoE["PPPoE Client<br/>(discovery + session fastpath)"]
-    PPPoX["PPPoX & pppd Stack<br/>(LCP / PAP / CHAP / IPCP / IPv6CP)"]
+    PPPoX["PPPoX & Native PPP Stack<br/>(LCP / PAP / CHAP-MD5 / IPCP / IPv6CP)"]
     DHCP["DHCP Plugin<br/>(DHCPv6 IA-NA / PD)<br/><i>dynamic symbol load</i>"]
     TUN["Virtual P2P if<br/>(wan0 / pppox0)"]
   end
@@ -54,7 +54,7 @@ flowchart LR
   TUN <--> UPPER["Upper-layer Routing & Linux-CP<br/>(ip4-unicast / ip6-unicast)"]
 ```
 
-- **控制面与数据面解耦**：PPPoE 发现帧（`pppoeclient-discovery-input`）与 PPP 控制帧（`pppox-input`、FSM 状态机及定时器）经 `vlib_handoff` 统一汇聚至 VPP 主线程（`thread 0`）处理；会话期 IPv4/IPv6 数据包（`pppoeclient-session-input` / `pppoeclient-session-output`、VLAN/QinQ 封装剥离与 TCP MSS 钳制）在各 Worker 线程无锁并行转发。
+- **控制面与数据面解耦**：PPPoE 发现帧（`pppoeclient-discovery-input`）与原生 PPP 控制帧（`pppox-input`、表驱动 RFC 1661 FSM 及事件驱动 `tw_timer_wheel_1t_3w_1024sl_ov` 定时器）经 `vlib_handoff` 统一汇聚至 VPP 主线程（`thread 0`）无锁处理；会话期 IPv4/IPv6 数据包（`pppoeclient-session-input` / `pppoeclient-session-output`、VLAN/QinQ 封装剥离与 TCP MSS 钳制）在各 Worker 线程无锁并行转发。
 
 ## 🚀 快速上手（Quick Start）
 
@@ -81,7 +81,7 @@ sudo dnf install ./vpp-pppoeclient-plugins-v27.02-rc0-fedora43.x86_64.rpm
 ```
 
 > **宿主 VPP 版本匹配要求**：VPP 开发周期快照（如 `27.02-rc0~...`）不承诺跨提交插件 ABI 兼容。请搭配 Release 说明中标注的**同源提交**构建的 `vpp` / `vpp-plugin-core` 使用。
-> 目前无输出设备类重命名守卫（Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) / `068fd58dc6`）已正式合入官方 `FDio/vpp@master`；若直接基于未打 Gerrit [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) 补丁的纯官方主干编译，插件拨号与转发完全正常，仅 `show pppoe client detail` 中的 DHCPv6 运行态字段显示 `<unavailable>`。
+> 无输出设备类重命名守卫（Gerrit [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) / `068fd58dc6`）与 DHCPv6 运行时状态导出（Gerrit [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) / `a861b9c3b2`）均已正式合入官方 `FDio/vpp@master`，直接基于最新官方主干编译即可开箱支持全部拨号、转发与 DHCPv6 IA-NA/PD 运行态观测，无需额外宿主补丁。
 
 ### 2. `/etc/vpp/startup.conf` 最小插件配置
 
@@ -221,14 +221,14 @@ cmake --build build-plugin
 本仓库采用**双分支布局**解耦发布工程与纯代码历史：
 
 ```text
-main 分支（工程门面与自动化打包）          master 分支（纯插件源码子树，对齐 VPP src/plugins/pppoeclient）
-├── .github/workflows/                   ├── CMakeLists.txt / FEATURE.yaml / PROVENANCE.md
-│   ├── ci.yml                           ├── pppoeclient.api / pppoeclient_api.c
+main 分支（工程门面与自动化打包）          master 分支（纯 Apache-2.0 插件源码子树，24 文件 / 15,890 行）
+├── .github/workflows/                   ├── CMakeLists.txt / FEATURE.yaml
+│   ├── ci.yml                           ├── pppoeclient.api / pppoeclient_api.c / pppoeclient_error.def
 │   ├── mirror-from-upstream.yml         ├── pppoeclient.h / pppoeclient.c / node.c
 │   └── auto-release.yml                 └── pppox/
-├── scripts/                                 ├── pppox.h / pppox.c / node.c / cli.c
-│   ├── build-binary-packages.sh             └── pppd/ (LCP, PAP, CHAP-MD5, IPCP, IPv6CP, FSM)
-│   ├── verify-prebuilt-package.sh
+├── scripts/                                 ├── pppox.h / pppox.c / pppox_error.def / node.c / cli.c
+│   ├── build-binary-packages.sh             ├── ppp_proto.h / ppp_fsm.{h,c} / ppp_lcp.{h,c}
+│   ├── verify-prebuilt-package.sh           └── ppp_auth.{h,c} / ppp_md5.{h,c} / ppp_ncp.{h,c}
 │   └── get-latest-fdio-stable-tag.sh
 ├── docs/PERFORMANCE{,_EN}.md
 └── LICENSE / NOTICE / THIRD_PARTY_LICENSES.md
@@ -242,8 +242,8 @@ main 分支（工程门面与自动化打包）          master 分支（纯插�
 | [`#45674`](https://gerrit.fd.io/r/c/vpp/+/45674) | `dhcp: export DHCPv6 runtime state for PPPoE observability` | **MERGED** (`0a143dac63`) |
 | [`#45677`](https://gerrit.fd.io/r/c/vpp/+/45677) | `linux-cp: tolerate missing neighbor on delete` | **MERGED** (`710b0bea14`) |
 | [`#46749`](https://gerrit.fd.io/r/c/vpp/+/46749) | `interface: skip tx node rename for no-output device classes` | **MERGED** (`068fd58dc6`) |
-| [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) | `dhcp: export DHCPv6 runtime state getters` | **OPEN**（`Verified+1`，待合入） |
-| [`#45678`](https://gerrit.fd.io/r/c/vpp/+/45678) | `pppoeclient: add PPPoE client plugin` | **OPEN**（`Verified+1`，插件主评审单） |
+| [`#47868`](https://gerrit.fd.io/r/c/vpp/+/47868) | `dhcp: export DHCPv6 runtime state getters` | **MERGED** (`a861b9c3b2`) |
+| [`#45678`](https://gerrit.fd.io/r/c/vpp/+/45678) | `pppoeclient: add PPPoE client plugin` | **OPEN**（PS 153 纯 `Apache-2.0` 原生 PPP 控制面重构，零 `pppd` / 零 `OpenSSL`） |
 | [`#45675`](https://gerrit.fd.io/r/c/vpp/+/45675) / [`#47281`](https://gerrit.fd.io/r/c/vpp/+/47281) | DPDK MFIB 日志降级 / DHCPv6-PD 无 Link-Local 崩溃修复 | **OPEN**（独立关联补丁） |
 
 [`mirror-from-upstream.yml`](./.github/workflows/mirror-from-upstream.yml) 每日自动从开发分支提取 `src/plugins/pppoeclient` 子树提交同步至 `master`，并在源码变更时自动触发 [`auto-release.yml`](./.github/workflows/auto-release.yml) 构建发布 6 发行版预编译包。
@@ -257,9 +257,7 @@ main 分支（工程门面与自动化打包）          master 分支（纯插�
 
 ## 📜 License
 
-仓库自有代码采用 [Apache-2.0](./LICENSE) 许可（版权归属与混合许可说明见 [`NOTICE`](./NOTICE)）。
-
-PPPoX 核内移植自上游 `pppd` 的协议实现文件（`pppox/pppd/`）保留各自原始的宽松 BSD / 混合许可证（`BSD-Attribution-HPND-disclaimer`、`HPND-INRIA-IMAG`、`Mackerras-3-Clause`、`Mackerras-3-Clause-acknowledgment`），代表性原始版权与免责声明完整收录于 [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)。
+本仓库（`main` 分支全部脚本/工作流/文档，以及 `master` 分支全部 24 个插件源码文件）均 100% 采用 [Apache-2.0](./LICENSE) 许可，已完全移除此前附带的第三方 `pppd` 代码，且编译与运行均无 `OpenSSL`（`libssl`/`libcrypto`）依赖。版权归属说明见 [`NOTICE`](./NOTICE)，第三方代码清退状态见 [`THIRD_PARTY_LICENSES.md`](./THIRD_PARTY_LICENSES.md)。
 
 ---
 

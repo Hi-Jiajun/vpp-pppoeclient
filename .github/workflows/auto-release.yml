@@ -26,10 +26,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Prebuilt packages default to the plugin development branch, which carries
-  # the plugin (#45678) plus pending Gerrit #47868 (dhcp6_*_get_runtime symbol
-  # exports; Gerrit #46749 is already merged in official FDio/vpp@master).
-  # Pass vpp_upstream_url=https://github.com/FDio/vpp.git for upstream-only builds.
+  # Prebuilt packages default to the plugin development branch (#45678).
+  # Gerrit #46749 and #47868 (dhcp6_*_get_runtime exports) are both merged
+  # in official FDio/vpp@master.
+  # Pass vpp_upstream_url=https://github.com/FDio/vpp.git for upstream builds.
   VPP_DEFAULT_URL: https://github.com/Hi-Jiajun/vpp.git
   VPP_DEFAULT_BRANCH: feat/pr-pppoeclient
 

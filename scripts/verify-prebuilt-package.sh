@@ -105,8 +105,9 @@ verify_elf() {
       grep -E '\((RPATH|RUNPATH)\)' <<<"${dyn_out}" >&2
       exit 1
     fi
-    if ! grep -q 'libcrypto\.so' <<<"${dyn_out}"; then
-      echo "Expected NEEDED entry for libcrypto.so in ${path}" >&2
+    if grep -Eq 'lib(crypto|ssl)\.so' <<<"${dyn_out}"; then
+      echo "Security/dependency check failed: unexpected OpenSSL dependency in ${path}" >&2
+      grep -E 'lib(crypto|ssl)\.so' <<<"${dyn_out}" >&2
       exit 1
     fi
     if readelf -lW "${path}" | grep 'GNU_STACK' | grep -q 'RWE'; then

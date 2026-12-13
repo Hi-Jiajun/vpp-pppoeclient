@@ -10,6 +10,7 @@
 > Note: the test VM's `show version` reported `v26.10-rc0~425-g3ee242713`; that was stale git
 > metadata left over from an earlier source sync. The plugin sources were verified byte-for-byte
 > identical to the tested snapshot commit `91ee6254d` (was `8ca924fcb` before the rebase).
+> The subsequent PS 153 pure `Apache-2.0` native PPP control-plane refactor keeps the worker dataplane fast-path nodes unchanged while removing control-plane polling and the `NUM_PPP = 128` static session cap.
 
 ## 1. Environment
 
