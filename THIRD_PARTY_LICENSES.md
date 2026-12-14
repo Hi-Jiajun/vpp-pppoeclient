@@ -11,8 +11,8 @@
   `Apache-2.0`**:
   - `master` branch: all 24 plugin source files carry
     `SPDX-License-Identifier: Apache-2.0`, use native `vppinfra` primitives,
-    and have zero build-time or runtime dependency on OpenSSL
-    (`libssl` / `libcrypto`).
+    and `pppoeclient_plugin.so` itself has zero direct OpenSSL
+    (`libssl` / `libcrypto`) link or runtime library dependency.
   - `main` branch: all packaging scripts, workflows, and documentation are
     licensed under [Apache-2.0](./LICENSE) (see [NOTICE](./NOTICE) for project
     copyright attributions).

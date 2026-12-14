@@ -10,7 +10,7 @@ Apache License, Version 2.0 (see LICENSE):
   and implement the PPPoE discovery and PPP control plane (LCP, PAP,
   CHAP-MD5, RFC 1321 MD5, IPCP, IPv6CP) natively on `vppinfra` primitives.
 - All third-party `pppd`-derived sources previously under `pppox/pppd/`
-  have been permanently removed, and the plugin has zero build-time or
-  runtime dependency on OpenSSL (`libssl` / `libcrypto`).
+  have been permanently removed, and `pppoeclient_plugin.so` itself has zero
+  direct OpenSSL (`libssl` / `libcrypto`) link or runtime library dependency.
 - All packaging scripts, GitHub Actions workflows, and documentation on the
   `main` branch are licensed under `Apache-2.0`.

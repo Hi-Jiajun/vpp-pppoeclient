@@ -15,20 +15,32 @@ permissions:
 
 jobs:
   lint:
-    name: Shell, YAML & Documentation Checks
+    name: Shell, YAML, Docs & Release Guard Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Check shell script syntax and ShellCheck
+      - name: Check every shell script syntax and ShellCheck
         shell: bash
         run: |
-          bash -n scripts/*.sh
-          shellcheck --severity=warning scripts/*.sh
+          set -euo pipefail
+          shopt -s nullglob
+          scripts=(scripts/*.sh)
+          if [[ ${#scripts[@]} -eq 0 ]]; then
+            echo "No shell scripts found under scripts/" >&2
+            exit 1
+          fi
+          for f in "${scripts[@]}"; do
+            echo "Syntax check: ${f}"
+            bash -n "${f}"
+          done
+          shellcheck --severity=warning "${scripts[@]}"
 
-      - name: Validate YAML files, licenses, and local Markdown links
+      - name: Validate YAML files, licenses, Markdown links, and typography
         shell: bash
         run: |
           python3 - <<'PY'
@@ -62,6 +74,7 @@ jobs:
               base_dir = os.path.dirname(mf) or "."
               with open(mf, "r", encoding="utf-8") as f:
                   text = f.read()
+              assert "\u00b7" not in text, f"Forbidden middle dot U+00B7 found in {mf}"
               for m in link_re.finditer(text):
                   target = m.group(1).strip()
                   if target.startswith(("http://", "https://", "mailto:")):
@@ -69,5 +82,12 @@ jobs:
                   resolved = os.path.normpath(os.path.join(base_dir, target))
                   assert os.path.exists(resolved), f"Broken relative link in {mf}: {target} -> {resolved}"
 
-          print("All YAML, license, and Markdown link checks passed.")
+          print("All YAML, license, typography, and Markdown link checks passed.")
           PY
+
+      - name: Run offline release guard regression suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/*.sh
+          ./scripts/test-release-guards.sh

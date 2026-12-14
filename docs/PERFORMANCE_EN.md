@@ -10,7 +10,7 @@
 > Note: the test VM's `show version` reported `v26.10-rc0~425-g3ee242713`; that was stale git
 > metadata left over from an earlier source sync. The plugin sources were verified byte-for-byte
 > identical to the tested snapshot commit `91ee6254d` (was `8ca924fcb` before the rebase).
-> The subsequent PS 153 pure `Apache-2.0` native PPP control-plane refactor keeps the worker dataplane fast-path nodes unchanged while removing control-plane polling and the `NUM_PPP = 128` static session cap.
+> **Baseline scope note**: All throughput, cycles/packet, and CPU figures on this page were captured on the historical baseline commit `91ee6254d` (2026-09-09) and have not yet been re-benchmarked on PS 153 / PS 154; PS 153 / PS 154 focused on the pure `Apache-2.0` native PPP control-plane refactor, removal of control-plane polling and the `NUM_PPP = 128` static cap, and 142 single-thread and dual-worker functional regression tests.
 
 ## 1. Environment
 

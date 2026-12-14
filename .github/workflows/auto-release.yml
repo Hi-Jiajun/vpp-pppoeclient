@@ -6,23 +6,40 @@ on:
   workflow_dispatch:
     inputs:
       vpp_upstream_url:
-        description: "VPP repository URL to build against (default: Hi-Jiajun/vpp fork; use https://github.com/FDio/vpp.git for upstream-only builds)"
+        description: "Host VPP repository URL (default: Hi-Jiajun/vpp fork; use https://github.com/FDio/vpp.git for upstream-only builds)"
         required: false
         default: ""
       vpp_ref:
-        description: "VPP tag, branch or SHA to build against (default: feat/pr-pppoeclient on the fork, master on FDio)"
+        description: "Host VPP tag, branch, or 40-char commit SHA (default: feat/pr-pppoeclient on fork, master on FDio)"
         required: false
         default: ""
       master_ref:
-        description: Commit ref on master branch to package (defaults to master tip)
+        description: "Plugin snapshot commit ref on master branch (defaults to master tip)"
         required: false
         default: ""
+      upstream_source_url:
+        description: "Upstream source VPP repository URL used to verify S:src/plugins/pppoeclient == M^{tree} (defaults to M trailer or Hi-Jiajun/vpp)"
+        required: false
+        default: ""
+      upstream_source_commit:
+        description: "40-char upstream source VPP commit SHA (S) that produced master_ref (defaults to Upstream-VPP-Commit trailer in M; required)"
+        required: false
+        default: ""
+      release_rev:
+        description: "Optional immutable revision suffix (encoded as -rev-<rev>) when republishing an otherwise identical (S/M/P/H) tuple"
+        required: false
+        default: ""
+      loose_vpp_dep:
+        description: "Use series-wide vpp version range instead of strict host VPP build version lock"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: auto-release-${{ inputs.vpp_upstream_url || 'fork' }}-${{ inputs.vpp_ref || 'default' }}
+  group: auto-release-${{ inputs.vpp_upstream_url || 'fork' }}-${{ inputs.vpp_ref || 'default' }}-${{ inputs.master_ref || 'master' }}-${{ inputs.release_rev || 'r0' }}
   cancel-in-progress: false
 
 env:
@@ -35,16 +52,28 @@ env:
 
 jobs:
   prepare:
-    name: Resolve immutable source commits
+    name: Resolve immutable S/M/P/H & verify gates
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     outputs:
       short_sha: ${{ steps.meta.outputs.short_sha }}
       full_sha: ${{ steps.meta.outputs.full_sha }}
+      plugin_tree: ${{ steps.meta.outputs.plugin_tree }}
+      packaging_full_sha: ${{ steps.meta.outputs.packaging_full_sha }}
+      upstream_source_commit: ${{ steps.meta.outputs.upstream_source_commit }}
+      upstream_source_url: ${{ steps.meta.outputs.upstream_source_url }}
       vpp_ref: ${{ steps.meta.outputs.vpp_ref }}
       vpp_upstream_url: ${{ steps.meta.outputs.vpp_upstream_url }}
       vpp_commit: ${{ steps.meta.outputs.vpp_commit }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_title: ${{ steps.meta.outputs.release_title }}
     steps:
+      - name: Checkout packaging branch (this workflow's ref)
+        uses: actions/checkout@v7
+        with:
+          path: packaging
+          fetch-depth: 1
+
       - name: Checkout master (pppoeclient source tree)
         uses: actions/checkout@v7
         with:
@@ -52,60 +81,145 @@ jobs:
           path: pppoeclient-src
           fetch-depth: 0
 
-      - name: Resolve plugin and host VPP commits
+      - name: Resolve immutable S/M/P/H/T, enforce compliance & provenance closure, and verify tag uniqueness
         id: meta
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
           INPUT_MASTER_REF: ${{ inputs.master_ref }}
           INPUT_VPP_URL: ${{ inputs.vpp_upstream_url }}
           INPUT_VPP_REF: ${{ inputs.vpp_ref }}
+          INPUT_UPSTREAM_SOURCE_URL: ${{ inputs.upstream_source_url }}
+          INPUT_UPSTREAM_SOURCE_COMMIT: ${{ inputs.upstream_source_commit }}
+          INPUT_RELEASE_REV: ${{ inputs.release_rev }}
         run: |
-          cd pppoeclient-src
-          if [[ -n "${INPUT_MASTER_REF}" ]]; then
-            git checkout -q "${INPUT_MASTER_REF}" --
-          fi
-          short_sha="$(git rev-parse --short HEAD)"
-          full_sha="$(git rev-parse HEAD)"
-          cd "${GITHUB_WORKSPACE}"
+          set -euo pipefail
+          chmod +x packaging/scripts/*.sh
 
-          vpp_upstream_url="${INPUT_VPP_URL:-${VPP_DEFAULT_URL}}"
+          # 1. Resolve packaging commit (P).
+          packaging_full_sha="$(./packaging/scripts/resolve-git-commit.sh --local-repo packaging --ref HEAD)"
 
-          resolve_remote_commit() {
-            local url="$1"
-            local ref="$2"
-            git ls-remote "${url}" \
-              "refs/heads/${ref}" \
-              "refs/tags/${ref}^{}" \
-              "refs/tags/${ref}" \
-              "${ref}" 2>/dev/null | awk 'NR==1{print $1}'
-          }
-
-          if [[ -n "${INPUT_VPP_REF}" ]]; then
-            vpp_ref="${INPUT_VPP_REF}"
-            vpp_commit="$(resolve_remote_commit "${vpp_upstream_url}" "${vpp_ref}")"
-            if [[ -z "${vpp_commit}" && "${vpp_ref}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-              vpp_commit="${vpp_ref}"
-            fi
-          elif [[ "${vpp_upstream_url}" == *"FDio/vpp"* ]]; then
-            vpp_ref="master"
-            vpp_commit="$(resolve_remote_commit "${vpp_upstream_url}" master)"
-          else
-            vpp_ref="${VPP_DEFAULT_BRANCH}"
-            vpp_commit="$(resolve_remote_commit "${vpp_upstream_url}" "${vpp_ref}")"
-          fi
-
-          if [[ -z "${vpp_commit}" ]]; then
-            echo "::error::Cannot resolve ${vpp_upstream_url} @ ${vpp_ref}" >&2
+          # 2. Resolve and check out pinned plugin snapshot commit (M) and root tree ID (T).
+          target_master_ref="${INPUT_MASTER_REF:-HEAD}"
+          full_sha="$(./packaging/scripts/resolve-git-commit.sh --local-repo pppoeclient-src --ref "${target_master_ref}")"
+          git -C pppoeclient-src checkout -q --detach "${full_sha}"
+          checked_plugin_sha="$(git -C pppoeclient-src rev-parse --verify "HEAD^{commit}")"
+          if [[ "${checked_plugin_sha}" != "${full_sha}" ]]; then
+            echo "::error::Plugin checkout HEAD mismatch: expected ${full_sha}, got ${checked_plugin_sha}" >&2
             exit 1
           fi
-          echo "Resolved plugin=${full_sha} against ${vpp_upstream_url} @ ${vpp_ref} (${vpp_commit})"
+          plugin_tree="$(git -C pppoeclient-src rev-parse --verify "HEAD^{tree}")"
+          short_sha="${full_sha:0:9}"
+
+          # 3. Mandatory P1-01 pure Apache-2.0 source tree gate on the actual checked-out plugin tree.
+          ./packaging/scripts/check-plugin-license.sh --plugin-source-dir pppoeclient-src
+
+          # 4. Resolve and strictly verify upstream source VPP commit (S) and S:src/plugins/pppoeclient == T (P0-B & P1-01).
+          upstream_source_commit="${INPUT_UPSTREAM_SOURCE_COMMIT}"
+          if [[ -z "${upstream_source_commit}" ]]; then
+            upstream_source_commit="$(
+              git -C pppoeclient-src log -1 --format=%B "${full_sha}" \
+                | sed -n 's/^Upstream-VPP-Commit:[[:space:]]*//p' \
+                | head -n 1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'
+            )"
+          fi
+          if [[ ! "${upstream_source_commit}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Formal release requires a verifiable 40-char upstream_source_commit (S); got '${upstream_source_commit:-<empty>}'" >&2
+            exit 1
+          fi
+          upstream_source_commit="$(echo "${upstream_source_commit}" | tr '[:upper:]' '[:lower:]')"
+
+          upstream_source_url="${INPUT_UPSTREAM_SOURCE_URL}"
+          if [[ -z "${upstream_source_url}" ]]; then
+            upstream_source_url="$(
+              git -C pppoeclient-src log -1 --format=%B "${full_sha}" \
+                | sed -n 's/^Upstream-VPP-Repo:[[:space:]]*//p' \
+                | head -n 1 | sed 's/[[:space:]]*$//'
+            )"
+          fi
+          if [[ -z "${upstream_source_url}" ]]; then
+            upstream_source_url="${INPUT_VPP_URL:-${VPP_DEFAULT_URL}}"
+          fi
+
+          ./packaging/scripts/verify-source-provenance.sh \
+            --source-repo-url "${upstream_source_url}" \
+            --source-commit "${upstream_source_commit}" \
+            --expected-tree "${plugin_tree}"
+
+          # 5. Resolve host VPP commit (H) with annotated tag dereferencing (P1-03).
+          vpp_upstream_url="${INPUT_VPP_URL:-${VPP_DEFAULT_URL}}"
+          if [[ -n "${INPUT_VPP_REF}" ]]; then
+            vpp_ref="${INPUT_VPP_REF}"
+          elif [[ "${vpp_upstream_url}" == *"FDio/vpp"* ]]; then
+            vpp_ref="master"
+          else
+            vpp_ref="${VPP_DEFAULT_BRANCH}"
+          fi
+          vpp_commit="$(./packaging/scripts/resolve-git-commit.sh --repo-url "${vpp_upstream_url}" --ref "${vpp_ref}")"
+
+          # 6. Compute immutable collision-free release tag and title from (S, M, P, H, rev) (P0-01 & P1-A).
+          id_file="${RUNNER_TEMP}/release-identity.env"
+          ./packaging/scripts/compute-release-identity.sh \
+            --vpp-upstream-url "${vpp_upstream_url}" \
+            --vpp-ref "${vpp_ref}" \
+            --host-vpp-commit "${vpp_commit}" \
+            --plugin-commit "${full_sha}" \
+            --packaging-commit "${packaging_full_sha}" \
+            --upstream-source-commit "${upstream_source_commit}" \
+            --release-rev "${INPUT_RELEASE_REV}" > "${id_file}"
+
+          release_tag=""
+          release_title=""
+          while IFS='=' read -r k v; do
+            case "${k}" in
+              release_tag) release_tag="${v}" ;;
+              release_title) release_title="${v}" ;;
+              upstream_source_commit) upstream_source_commit="${v}" ;;
+            esac
+          done < "${id_file}"
+
+          if [[ -z "${release_tag}" || -z "${release_title}" ]]; then
+            echo "::error::compute-release-identity.sh returned empty tag/title" >&2
+            exit 1
+          fi
+
+          # 7. Fail fast & fail-closed if release or tag exists, or if lookup returns any non-404 status (P1-A & P1-02).
+          ./packaging/scripts/check-release-absent.sh \
+            --repo "${GITHUB_REPO}" \
+            --tag "${release_tag}"
+
+          set +e
+          git -C packaging ls-remote --exit-code --tags origin "refs/tags/${release_tag}" >/dev/null 2>&1
+          tag_rc=$?
+          set -e
+          if [[ "${tag_rc}" -eq 0 ]]; then
+            echo "::error::Git tag '${release_tag}' already exists on origin. Refusing to reuse or clobber an immutable release tag." >&2
+            exit 1
+          elif [[ "${tag_rc}" -ne 2 ]]; then
+            echo "::error::Failed to verify remote tag uniqueness (git ls-remote exit ${tag_rc}); refusing to continue." >&2
+            exit 1
+          fi
+
+          echo "Resolved release tuple:"
+          echo "  tag=${release_tag}"
+          echo "  S (upstream source VPP) = ${upstream_source_commit} (${upstream_source_url})"
+          echo "  M (plugin snapshot)     = ${full_sha} (tree ${plugin_tree})"
+          echo "  P (packaging main)      = ${packaging_full_sha}"
+          echo "  H (host VPP build)      = ${vpp_commit} (${vpp_upstream_url} @ ${vpp_ref})"
 
           {
             echo "short_sha=${short_sha}"
             echo "full_sha=${full_sha}"
+            echo "plugin_tree=${plugin_tree}"
+            echo "packaging_full_sha=${packaging_full_sha}"
+            echo "upstream_source_commit=${upstream_source_commit}"
+            echo "upstream_source_url=${upstream_source_url}"
             echo "vpp_ref=${vpp_ref}"
             echo "vpp_upstream_url=${vpp_upstream_url}"
             echo "vpp_commit=${vpp_commit}"
+            echo "release_tag=${release_tag}"
+            echo "release_title=${release_title}"
           } >> "${GITHUB_OUTPUT}"
 
   build-prebuilt-packages:
@@ -182,6 +296,11 @@ jobs:
             make_os_version_id: "43"
             cc_override: gcc
             skip_install_dep: "true"
+            # Note (P2-01): openssl and openssl-devel are installed solely as host
+            # build-environment prerequisites for upstream VPP's top-level CMake
+            # find_package(OpenSSL) and RubyGems HTTPS (fpm install).
+            # pppoeclient_plugin.so itself has zero OpenSSL headers or linkage,
+            # strictly verified by verify-prebuilt-package.sh (readelf -dW).
             bootstrap_cmd: |
               dnf install -y \
                 openssl git ca-certificates ruby ruby-devel gcc gcc-c++ make \
@@ -199,6 +318,9 @@ jobs:
             make_os_version_id: ""
             cc_override: ""
             skip_install_dep: "true"
+            # Note (P2-01): openssl and openssl-devel are host build-environment
+            # prerequisites only (VPP CMake + RubyGems HTTPS); verify-prebuilt-package.sh
+            # enforces zero libssl/libcrypto DT_NEEDED in pppoeclient_plugin.so.
             bootstrap_cmd: |
               dnf install -y dnf-plugins-core epel-release
               dnf config-manager --set-enabled crb || true
@@ -226,18 +348,39 @@ jobs:
           restore-keys: |
             ccache-${{ matrix.distro_id }}-
 
-      - name: Checkout packaging branch (this workflow's ref)
+      - name: Checkout pinned packaging commit (P)
         uses: actions/checkout@v7
         with:
+          ref: ${{ needs.prepare.outputs.packaging_full_sha }}
           path: packaging
           fetch-depth: 1
 
-      - name: Checkout pinned master commit (pppoeclient source tree)
+      - name: Checkout pinned master commit (M)
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.full_sha }}
           path: pppoeclient-src
           fetch-depth: 1
+
+      - name: Assert checked-out packaging (P) and plugin (M/T) commits
+        shell: bash
+        env:
+          EXPECTED_P: ${{ needs.prepare.outputs.packaging_full_sha }}
+          EXPECTED_M: ${{ needs.prepare.outputs.full_sha }}
+          EXPECTED_T: ${{ needs.prepare.outputs.plugin_tree }}
+        run: |
+          set -euo pipefail
+          actual_p="$(git -C packaging rev-parse --verify "HEAD^{commit}")"
+          actual_m="$(git -C pppoeclient-src rev-parse --verify "HEAD^{commit}")"
+          actual_t="$(git -C pppoeclient-src rev-parse --verify "HEAD^{tree}")"
+          if [[ "${actual_p}" != "${EXPECTED_P}" ]]; then
+            echo "::error::Packaging HEAD mismatch: expected ${EXPECTED_P}, got ${actual_p}" >&2
+            exit 1
+          fi
+          if [[ "${actual_m}" != "${EXPECTED_M}" || "${actual_t}" != "${EXPECTED_T}" ]]; then
+            echo "::error::Plugin HEAD/tree mismatch: expected ${EXPECTED_M}/${EXPECTED_T}, got ${actual_m}/${actual_t}" >&2
+            exit 1
+          fi
 
       - name: Install packaging tools
         shell: bash
@@ -254,6 +397,10 @@ jobs:
           VPP_REF_LABEL: ${{ needs.prepare.outputs.vpp_ref }}
           SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
           FULL_SHA: ${{ needs.prepare.outputs.full_sha }}
+          PLUGIN_TREE: ${{ needs.prepare.outputs.plugin_tree }}
+          PACKAGING_FULL_SHA: ${{ needs.prepare.outputs.packaging_full_sha }}
+          UPSTREAM_SOURCE_COMMIT: ${{ needs.prepare.outputs.upstream_source_commit }}
+          LOOSE_VPP_DEP: ${{ inputs.loose_vpp_dep }}
           SKIP_INSTALL_DEP: ${{ matrix.skip_install_dep }}
           PACKAGE_TYPE: ${{ matrix.package_type }}
           PACKAGE_ARCH: ${{ matrix.package_arch }}
@@ -263,15 +410,26 @@ jobs:
           MAKE_OS_VERSION_ID: ${{ matrix.make_os_version_id }}
           CC_OVERRIDE: ${{ matrix.cc_override }}
         run: |
+          set -euo pipefail
           extra_args=()
           if [[ "${SKIP_INSTALL_DEP}" == "true" ]]; then
             extra_args+=(--skip-install-dep)
           fi
-          chmod +x packaging/scripts/build-binary-packages.sh
+          if [[ "${LOOSE_VPP_DEP}" == "true" ]]; then
+            extra_args+=(--loose-vpp-dep)
+          fi
+          chmod +x packaging/scripts/*.sh
           ./packaging/scripts/build-binary-packages.sh \
             --vpp-repo-url "${VPP_UPSTREAM_URL}" \
             --vpp-ref "${VPP_COMMIT}" \
             --vpp-ref-label "${VPP_REF_LABEL}" \
+            --expected-vpp-commit "${VPP_COMMIT}" \
+            --expected-plugin-sha "${FULL_SHA}" \
+            --expected-plugin-tree "${PLUGIN_TREE}" \
+            --expected-packaging-sha "${PACKAGING_FULL_SHA}" \
+            --packaging-sha "${PACKAGING_FULL_SHA}" \
+            --plugin-tree "${PLUGIN_TREE}" \
+            --upstream-vpp-commit "${UPSTREAM_SOURCE_COMMIT}" \
             --package-type "${PACKAGE_TYPE}" \
             --package-arch "${PACKAGE_ARCH}" \
             --distro-id "${DISTRO_ID}" \
@@ -281,28 +439,53 @@ jobs:
             --cc "${CC_OVERRIDE}" \
             "${extra_args[@]}" \
             --plugin-source-dir "${GITHUB_WORKSPACE}/pppoeclient-src" \
+            --stage-vpp-runtime-dir "${RUNNER_TEMP}/vpp-runtime" \
+            --metadata-out "${RUNNER_TEMP}/build-meta.env" \
             --output-dir dist \
             --short-sha "${SHORT_SHA}" \
             --full-sha "${FULL_SHA}"
           ccache -s || true
           ls -lh dist
 
-      - name: Verify precompiled package smoke test
+      - name: Verify precompiled package, provenance S/M/P/H/T, and host VPP load smoke
         shell: bash
         env:
           PACKAGE_TYPE: ${{ matrix.package_type }}
           PLUGIN_LIB_DIR: ${{ matrix.plugin_lib_dir }}
+          EXPECT_S: ${{ needs.prepare.outputs.upstream_source_commit }}
+          EXPECT_M: ${{ needs.prepare.outputs.full_sha }}
+          EXPECT_T: ${{ needs.prepare.outputs.plugin_tree }}
+          EXPECT_P: ${{ needs.prepare.outputs.packaging_full_sha }}
+          EXPECT_H: ${{ needs.prepare.outputs.vpp_commit }}
         run: |
-          package_file="$(find dist -maxdepth 1 -type f \( -name '*.deb' -o -name '*.rpm' \) | head -n 1)"
-          if [[ -z "${package_file}" ]]; then
-            echo "No built package found in dist/" >&2
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source "${RUNNER_TEMP}/build-meta.env"
+          if [[ -z "${PACKAGE_FILE:-}" || ! -f "${PACKAGE_FILE}" ]]; then
+            echo "Built package file not found: ${PACKAGE_FILE:-<empty>}" >&2
             exit 1
+          fi
+          expected_ver="${VPP_EXACT_DEP_VERSION}"
+          if [[ "${VPP_DEP_MODE}" == "loose" ]]; then
+            expected_ver="${VPP_VERSION}"
           fi
           chmod +x packaging/scripts/verify-prebuilt-package.sh
           ./packaging/scripts/verify-prebuilt-package.sh \
             --package-type "${PACKAGE_TYPE}" \
-            --package-file "${package_file}" \
-            --plugin-lib-dir "${PLUGIN_LIB_DIR}"
+            --package-file "${PACKAGE_FILE}" \
+            --plugin-lib-dir "${PLUGIN_LIB_DIR}" \
+            --vpp-dep-mode "${VPP_DEP_MODE}" \
+            --expected-vpp-version "${expected_ver}" \
+            --expect-source-sha "${EXPECT_S}" \
+            --expect-master-sha "${EXPECT_M}" \
+            --expect-plugin-tree "${EXPECT_T}" \
+            --expect-packaging-sha "${EXPECT_P}" \
+            --expect-host-sha "${EXPECT_H}" \
+            --api-file "${GITHUB_WORKSPACE}/pppoeclient-src/pppoeclient.api" \
+            --vpp-bin "${RUNNER_TEMP}/vpp-runtime/bin/vpp" \
+            --vpp-lib-dir "${RUNNER_TEMP}/vpp-runtime/lib" \
+            --vpp-plugin-dir "${RUNNER_TEMP}/vpp-runtime/vpp_plugins" \
+            --require-vpp-load-smoke
 
       - name: Upload package artifact
         uses: actions/upload-artifact@v7
@@ -311,7 +494,7 @@ jobs:
           path: dist/*
 
   create-release:
-    name: Publish release
+    name: Publish immutable release & compliant source archive
     needs:
       - prepare
       - build-prebuilt-packages
@@ -324,40 +507,101 @@ jobs:
       cancel-in-progress: false
 
     steps:
-      - name: Download built artifacts
+      - name: Checkout pinned packaging commit (P)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.packaging_full_sha }}
+          path: packaging
+          fetch-depth: 1
+
+      - name: Checkout pinned master commit (M)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.full_sha }}
+          path: pppoeclient-src
+          fetch-depth: 1
+
+      - name: Download built binary artifacts
         uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS and release notes
+      - name: Build compliant source archive, checksums, and release notes
         id: meta
         shell: bash
         env:
-          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RELEASE_TITLE: ${{ needs.prepare.outputs.release_title }}
           FULL_SHA: ${{ needs.prepare.outputs.full_sha }}
+          PLUGIN_TREE: ${{ needs.prepare.outputs.plugin_tree }}
+          PACKAGING_FULL_SHA: ${{ needs.prepare.outputs.packaging_full_sha }}
+          UPSTREAM_SOURCE_COMMIT: ${{ needs.prepare.outputs.upstream_source_commit }}
+          UPSTREAM_SOURCE_URL: ${{ needs.prepare.outputs.upstream_source_url }}
           VPP_REF: ${{ needs.prepare.outputs.vpp_ref }}
           VPP_COMMIT: ${{ needs.prepare.outputs.vpp_commit }}
           VPP_UPSTREAM_URL: ${{ needs.prepare.outputs.vpp_upstream_url }}
+          LOOSE_VPP_DEP: ${{ inputs.loose_vpp_dep }}
         run: |
+          set -euo pipefail
+          chmod +x packaging/scripts/*.sh
+
+          # Re-assert checked-out commits before bundling source archive (P1-03).
+          actual_p="$(git -C packaging rev-parse --verify "HEAD^{commit}")"
+          actual_m="$(git -C pppoeclient-src rev-parse --verify "HEAD^{commit}")"
+          actual_t="$(git -C pppoeclient-src rev-parse --verify "HEAD^{tree}")"
+          if [[ "${actual_p}" != "${PACKAGING_FULL_SHA}" || "${actual_m}" != "${FULL_SHA}" || "${actual_t}" != "${PLUGIN_TREE}" ]]; then
+            echo "::error::Checkout identity mismatch in create-release" >&2
+            exit 1
+          fi
+
+          # Generate compliant Apache-2.0 source tarball + standalone PROVENANCE-MANIFEST.txt + SOURCE-SHA256SUMS (P1-02).
+          ./packaging/scripts/package-source-archive.sh \
+            --plugin-source-dir pppoeclient-src \
+            --packaging-dir packaging \
+            --output-dir dist \
+            --release-tag "${RELEASE_TAG}" \
+            --plugin-commit "${FULL_SHA}" \
+            --plugin-tree "${PLUGIN_TREE}" \
+            --packaging-commit "${PACKAGING_FULL_SHA}" \
+            --host-vpp-commit "${VPP_COMMIT}" \
+            --host-vpp-url "${VPP_UPSTREAM_URL}" \
+            --host-vpp-ref "${VPP_REF}" \
+            --upstream-source-commit "${UPSTREAM_SOURCE_COMMIT}"
+
+          source_archive="vpp-pppoeclient-source-${RELEASE_TAG}.tar.gz"
+
           (
             cd dist
-            sha256sum -- *.deb *.rpm | sort -k2 > SHA256SUMS
+            sha256sum -- *.deb *.rpm "${source_archive}" PROVENANCE-MANIFEST.txt | LC_ALL=C sort -k2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+            sha256sum -c SOURCE-SHA256SUMS
           )
           cat dist/SHA256SUMS
 
           release_date="$(date -u +'%Y-%m-%d %H:%M:%S UTC')"
-          vpp_ref_sanitized="$(echo "${VPP_REF}" | sed 's/[^A-Za-z0-9._-]/-/g')"
-          vpp_repo_label="$(echo "${VPP_UPSTREAM_URL}" | sed -E 's#^https?://(www\.)?github\.com/##; s#\.git$##')"
-          release_tag="fdio-vpp-${vpp_ref_sanitized}-${SHORT_SHA}"
-          release_title="${vpp_repo_label}@${VPP_REF} Prebuilt Packages (${SHORT_SHA})"
+          dep_mode="strict"
+          if [[ "${LOOSE_VPP_DEP}" == "true" ]]; then
+            dep_mode="loose"
+          fi
 
           cat > release-notes.md <<EOF
-          Automated prebuilt \`pppoeclient_plugin.so\` packages built on **${release_date}**.
+          Immutable prebuilt \`pppoeclient_plugin.so\` packages and compliant Apache-2.0 source archive published on **${release_date}**.
 
-          - **Plugin commit (\`master\`)**: \`${FULL_SHA}\`
-          - **Host VPP source**: \`${VPP_UPSTREAM_URL}\` @ \`${VPP_REF}\` (\`${VPP_COMMIT}\`)
-          - **ABI requirement**: Install alongside a \`vpp\` / \`vpp-plugin-core\` runtime built from the matching VPP commit.
+          ### Release Provenance (S / M / P / H / T)
+          - **S — Upstream source VPP commit**: \`${UPSTREAM_SOURCE_COMMIT}\` (\`${UPSTREAM_SOURCE_URL}\`, verified \`S:src/plugins/pppoeclient == T\`)
+          - **M — Plugin snapshot commit (\`master\`, tag target)**: \`${FULL_SHA}\` (root tree \`T=${PLUGIN_TREE}\`)
+          - **P — Packaging / release commit (\`main\`)**: \`${PACKAGING_FULL_SHA}\`
+          - **H — Host VPP build commit**: \`${VPP_COMMIT}\` (\`${VPP_UPSTREAM_URL}\` @ \`${VPP_REF}\`)
+          - **Package \`vpp\` dependency mode**: \`${dep_mode}\`
+
+          ### Compliant Source Archive
+          - This release tag points directly to the \`master\` plugin snapshot commit \`M\` (\`${FULL_SHA}\`), so GitHub's auto-generated tag source archive contains only the bare plugin subtree.
+          - For redistribution or license-complete source builds, download the attached compliant source archive \`${source_archive}\` (verified by \`SOURCE-SHA256SUMS\` and \`SHA256SUMS\`), which bundles \`src/plugins/pppoeclient/\` together with \`LICENSE\`, \`NOTICE\`, \`THIRD_PARTY_LICENSES.md\`, and \`PROVENANCE-MANIFEST.txt\`.
+
+          ### Host ABI Requirement
+          - Install alongside a \`vpp\` / \`vpp-plugin-core\` runtime built from the matching host VPP commit (\`${VPP_COMMIT}\`).
+          - All prebuilt binaries passed mandatory \`readelf\` (zero \`RPATH\`/\`RUNPATH\`, zero \`libssl\`/\`libcrypto\`, explicit non-executable \`GNU_STACK\`), full 12-message \`pppoeclient.api\` RPC verification, \`S/M/P/H/T\` provenance equality checks, and target-container \`vpp\` plugin load smoke tests.
 
           ### SHA-256 Checksums (\`SHA256SUMS\`)
           \`\`\`text
@@ -367,32 +611,55 @@ jobs:
           sed -i 's/^          //' release-notes.md
 
           {
-            echo "tag=${release_tag}"
-            echo "title=${release_title}"
+            echo "source_archive=${source_archive}"
           } >> "${GITHUB_OUTPUT}"
 
-      - name: Publish or update GitHub Release
+      - name: Publish immutable GitHub Release (target M) and read back tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          TITLE: ${{ steps.meta.outputs.title }}
-          TARGET_SHA: ${{ needs.prepare.outputs.full_sha }}
+          GITHUB_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.release_tag }}
+          TITLE: ${{ needs.prepare.outputs.release_title }}
+          TARGET_M_SHA: ${{ needs.prepare.outputs.full_sha }}
+          SOURCE_ARCHIVE: ${{ steps.meta.outputs.source_archive }}
         shell: bash
         run: |
-          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" \
-              --repo "${{ github.repository }}" \
-              dist/*.deb dist/*.rpm dist/SHA256SUMS \
-              --clobber
-            gh release edit "${TAG}" \
-              --repo "${{ github.repository }}" \
-              --title "${TITLE}" \
-              --notes-file release-notes.md
-          else
-            gh release create "${TAG}" \
-              --repo "${{ github.repository }}" \
-              --target "${TARGET_SHA}" \
-              --title "${TITLE}" \
-              --notes-file release-notes.md \
-              dist/*.deb dist/*.rpm dist/SHA256SUMS
+          set -euo pipefail
+          # Strict immutability check (fail-closed): accept ONLY explicit HTTP 404 (P0-01, P1-A & P1-02).
+          ./packaging/scripts/check-release-absent.sh \
+            --repo "${GITHUB_REPO}" \
+            --tag "${TAG}"
+
+          set +e
+          git -C packaging ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1
+          tag_rc=$?
+          set -e
+          if [[ "${tag_rc}" -eq 0 ]]; then
+            echo "::error::Git tag '${TAG}' already exists on origin. Aborting without overwriting tag." >&2
+            exit 1
+          elif [[ "${tag_rc}" -ne 2 ]]; then
+            echo "::error::Failed to verify remote tag uniqueness (git ls-remote exit ${tag_rc}); aborting." >&2
+            exit 1
           fi
+
+          # Publish immutable release targeting master snapshot M (VPP/README.md release contract, P0-B).
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPO}" \
+            --target "${TARGET_M_SHA}" \
+            --title "${TITLE}" \
+            --notes-file release-notes.md \
+            dist/*.deb \
+            dist/*.rpm \
+            "dist/${SOURCE_ARCHIVE}" \
+            dist/PROVENANCE-MANIFEST.txt \
+            dist/SOURCE-SHA256SUMS \
+            dist/SHA256SUMS
+
+          # Read-back verification: fetch published tag through authenticated origin and confirm it resolves precisely to M (P0-B).
+          git -C packaging fetch -q --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          resolved_tag_commit="$(git -C packaging rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if [[ "${resolved_tag_commit}" != "${TARGET_M_SHA}" ]]; then
+            echo "::error::Post-publish tag read-back mismatch: refs/tags/${TAG} resolved to ${resolved_tag_commit}, expected M=${TARGET_M_SHA}" >&2
+            exit 1
+          fi
+          echo "Verified published tag refs/tags/${TAG} resolves cleanly to M=${TARGET_M_SHA}"

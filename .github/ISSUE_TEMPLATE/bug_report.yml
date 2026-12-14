@@ -19,7 +19,7 @@ body:
     attributes:
       label: Host VPP & Package Version
       description: Output of `vppctl show version verbose` and installed `vpp-pppoeclient-plugins` version (or git commit)
-      placeholder: "v27.02-rc0~687-gb1fa142b0 / fdio-vpp-feat-pr-pppoeclient-26c69c6"
+      placeholder: "v27.02-rc0~687-gb1fa142b0 / vpp-feat-pr-pppoeclient-h<host_sha9>-m<master_sha9>-p<pkg_sha9>-s<src_sha9>"
     validations:
       required: true
   - type: input
